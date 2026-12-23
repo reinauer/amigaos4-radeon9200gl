@@ -10,10 +10,12 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <stdlib.h>
 
 #include <exec/exec.h>
 #include <intuition/intuition.h>
 #include <proto/exec.h>
+#include <proto/dos.h>
 #include <proto/intuition.h>
 #include <proto/mesa.h>
 #include <interfaces/mesa.h>
@@ -27,7 +29,20 @@ struct MesaIFace      *IMesa         = NULL;
 
 int main(int argc, char **argv)
 {
-    int depth_scene = argc > 1 && !strcmp(argv[1], "DEPTH");
+    /* r9200_gltest [DEPTH] [RESIZE w h [w h ...]]: RESIZE sets the window's
+       inner size to each pair in turn, one frame apart, and stays at the last */
+    int depth_scene = 0;
+    int resize[16], nresize = 0, next_resize = 0;
+    for (int a = 1; a < argc; a++) {
+        if (!strcmp(argv[a], "DEPTH")) depth_scene = 1;
+        else if (!strcmp(argv[a], "RESIZE")) {
+            while (a + 2 < argc && nresize + 2 <= 16 && atoi(argv[a + 1]) > 0) {
+                resize[nresize++] = atoi(argv[a + 1]);
+                resize[nresize++] = atoi(argv[a + 2]);
+                a += 2;
+            }
+        }
+    }
     struct Window *win = NULL;
     MesaDrawable drawable = NULL;
     MesaContext ctx = NULL;
@@ -64,6 +79,10 @@ int main(int argc, char **argv)
         WA_Top,          80,
         WA_InnerWidth,   480,
         WA_InnerHeight,  320,
+        WA_MinWidth,     64,
+        WA_MinHeight,    48,
+        WA_MaxWidth,     ~0U,
+        WA_MaxHeight,    ~0U,
         WA_Flags,        WFLG_CLOSEGADGET | WFLG_DRAGBAR | WFLG_DEPTHGADGET |
                          WFLG_SIZEGADGET | WFLG_ACTIVATE,
         WA_IDCMP,        IDCMP_CLOSEWINDOW | IDCMP_NEWSIZE,
@@ -229,7 +248,7 @@ int main(int argc, char **argv)
         IMesa->glBindVertexArray(vao);
     }
 
-    int running = 1;
+    int running = 1, redraw = 0, settled = 1;
     while (running) {
         int iw = win->Width - win->BorderLeft - win->BorderRight;
         int ih = win->Height - win->BorderTop - win->BorderBottom;
@@ -258,10 +277,24 @@ int main(int argc, char **argv)
         }
         IMesa->MesaSwapBuffers(drawable);
 
-        IExec->WaitPort(win->UserPort);
+        if (settled && next_resize < nresize) {
+            IDOS->Delay(25);
+            IIntuition->ChangeWindowBox(win, win->LeftEdge, win->TopEdge,
+                resize[next_resize] + win->BorderLeft + win->BorderRight,
+                resize[next_resize + 1] + win->BorderTop + win->BorderBottom);
+            next_resize += 2;
+            settled = 0;   /* next request only once this one is drawn */
+        }
+
+        /* the drawable takes the new window size in MesaSwapBuffers, so
+           after a resize draw one more frame at the new size */
+        if (!redraw) IExec->WaitPort(win->UserPort);
+        else settled = 1;
+        redraw = 0;
         struct IntuiMessage *msg;
         while ((msg = (struct IntuiMessage *)IExec->GetMsg(win->UserPort)) != NULL) {
             if (msg->Class == IDCMP_CLOSEWINDOW) running = 0;
+            if (msg->Class == IDCMP_NEWSIZE) redraw = 1;
             IExec->ReplyMsg((struct Message *)msg);
         }
     }
