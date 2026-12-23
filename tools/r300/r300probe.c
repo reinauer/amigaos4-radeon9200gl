@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -24,6 +24,10 @@
  *                        PIXELS: print the quad's pixels afterwards;
  *                        CONST: the shader outputs grey 0.5 instead of the colour;
  *                        EDGE=n: SC_EDGERULE value;
+ *                        GOURAUD: red, green, blue, white at the corners;
+ *                        BLEND: alpha 0.5 over a dark grey background
+ *                        (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA). Every
+ *                        pixel is checked against the expected colour;
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -129,7 +133,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend; };
 
 static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
 {
@@ -145,7 +149,8 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     if (!bm) { printf("AllocBitMap failed\n"); return 10; }
     if (depth != 16) { printf("screen depth %lu: this test handles 16-bit only\n", (unsigned long)depth);
                        IGraphics->FreeBitMap(bm); return 10; }
-    const uint16 marker = 0x5a5a;
+    /* background: a marker, or with BLEND a dark grey to blend over */
+    const uint16 marker = o->blend ? 0x39e7 : 0x5a5a;
 
     APTR base = NULL; uint32 bpr = 0;
     APTR lock = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &base, LBM_BytesPerRow, &bpr, TAG_DONE);
@@ -194,8 +199,10 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x4e28, gpu);                          /* RB3D_COLOROFFSET0 */
     R(0x4e38, pitch | (4u << 21));           /* RB3D_COLORPITCH0: pitch, RGB565, no swap */
     R(0x4e00, 0);                            /* RB3D_CCTL */
-    R(0x4e04, 0);                            /* RB3D_BLENDCNTL: no blending */
-    R(0x4e08, 0);                            /* RB3D_ABLENDCNTL */
+    /* RB3D_BLENDCNTL: off, or src * GL_SRC_ALPHA + dst * GL_ONE_MINUS_SRC_ALPHA
+       (add and clamp), reading the destination */
+    R(0x4e04, o->blend ? (1u | (1u << 2) | (0u << 12) | (38u << 16) | (39u << 24)) : 0);
+    R(0x4e08, 0);                            /* RB3D_ABLENDCNTL: not used (no SEPARATE_ALPHA) */
     R(0x4e0c, 0xf);                          /* RB3D_COLOR_CHANNEL_MASK: all */
     R(0x4e18, 0);                            /* RB3D_ROPCNTL */
     R(0x4e50, 0);                            /* RB3D_DITHER_CTL */
@@ -273,7 +280,15 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x21dc, 0);                            /* VAP_PSC_SGN_NORM_CNTL */
 
     /* the quad, as a triangle fan (or a list of two triangles) */
-    const float r = 1.0f, g = 0.5f, b = 0.25f, a = 0.0f;
+    /* vertex colours: one flat colour, or (GOURAUD) red, green, blue, white
+       at the corners; alpha 0.5 when blending */
+    const float va = o->blend ? 0.5f : 1.0f;
+    float vc[4][4] = { { 1, 0.5f, 0.25f, va }, { 1, 0.5f, 0.25f, va },
+                       { 1, 0.5f, 0.25f, va }, { 1, 0.5f, 0.25f, va } };
+    if (o->gouraud) {
+        static const float gc[4][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 1, 1 } };
+        for (int i = 0; i < 4; i++) for (int c = 0; c < 3; c++) vc[i][c] = gc[i][c];
+    }
     static const int fan[4] = { 0, 1, 2, 3 }, lst[6] = { 0, 1, 2, 0, 2, 3 };
     const int *ord = o->list ? lst : fan;
     int nv = o->list ? 6 : 4;
@@ -288,7 +303,7 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     for (int k = 0; k < nv; k++) {
         int i = ord[k];
         uint32 v[8] = { fbits(vx[i]), fbits(vy[i]), fbits(0.0f), fbits(1.0f),
-                        fbits(r), fbits(g), fbits(b), fbits(a) };
+                        fbits(vc[i][0]), fbits(vc[i][1]), fbits(vc[i][2]), fbits(vc[i][3]) };
         for (int j = 0; j < 8; j++) {
             if (o->direct) R(0x2000, v[j]);  /* VAP_PORT_DATA0 */
             else cbuf[cn++] = v[j];
@@ -344,9 +359,50 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             for (int x = X0 - 2; x < X1 + 2; x++) printf(" %04x", (unsigned)px[y * pitch + x]);
             printf("\n");
         }
+    /* expected colour of each pixel: interpolate at the pixel centre within
+       its triangle of the fan (0,1,2 above the diagonal, 0,2,3 below), blend,
+       compare channel by channel in RGB565 units */
+    int maxerr[3] = { 0, 0, 0 }, bad = 0, wx = -1, wy = -1;
+    for (int y = Y0; y < Y1; y++) for (int x = X0; x < X1; x++) {
+        float cx = x + 0.5f, cy = y + 0.5f;
+        int t1 = (cy - Y0) <= (cx - X0) ? 1 : 3;      /* second vertex of the triangle */
+        int i0 = 0, i1 = t1, i2 = 2;
+        float x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
+        float den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+        float l0 = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) / den;
+        float l1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) / den;
+        float l2 = 1.0f - l0 - l1;
+        float e[3];
+        uint16 dv = marker;
+        float dst[3] = { ((dv >> 11) & 31) / 31.0f, ((dv >> 5) & 63) / 63.0f, (dv & 31) / 31.0f };
+        for (int c = 0; c < 3; c++) {
+            float sc = l0 * vc[i0][c] + l1 * vc[i1][c] + l2 * vc[i2][c];
+            float al = l0 * vc[i0][3] + l1 * vc[i1][3] + l2 * vc[i2][3];
+            e[c] = o->blend ? sc * al + dst[c] * (1.0f - al) : sc;
+            if (e[c] < 0) e[c] = 0;
+            if (e[c] > 1) e[c] = 1;
+        }
+        uint16 v = px[y * pitch + x];
+        int got[3] = { (v >> 11) & 31, (v >> 5) & 63, v & 31 };
+        int want[3] = { (int)(e[0] * 31 + 0.5f), (int)(e[1] * 63 + 0.5f), (int)(e[2] * 31 + 0.5f) };
+        int badpx = 0;
+        for (int c = 0; c < 3; c++) {
+            int d = got[c] > want[c] ? got[c] - want[c] : want[c] - got[c];
+            if (d > maxerr[c]) { maxerr[c] = d; }
+            if (d > (c == 1 ? 2 : 1)) badpx = 1;
+        }
+        if (badpx && !bad++) { wx = x; wy = y; }
+    }
+    printf("expected colours: max error r %d g %d b %d (of 31/63/31); %d pixels off by more than 1 (g 2)",
+           maxerr[0], maxerr[1], maxerr[2], bad);
+    if (bad) printf(", first at %d,%d", wx, wy);
+    printf("\n");
+    printf("corners: %04x %04x %04x %04x\n", (unsigned)px[Y0 * pitch + X0], (unsigned)px[Y0 * pitch + X1 - 1],
+           (unsigned)px[(Y1 - 1) * pitch + X1 - 1], (unsigned)px[(Y1 - 1) * pitch + X0]);
+    if (!bad && inside) { IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 0; }
     IGraphics->UnlockBitMap(lock);
     IGraphics->FreeBitMap(bm);
-    return inside ? 0 : 5;
+    return 5;
 }
 
 int main(int argc, char **argv)
@@ -386,6 +442,8 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "SCOPEN")) o.scopen = 1;
             if (!strcasecmp(argv[i], "CLIPOPEN")) o.clipopen = 1;
             if (!strcasecmp(argv[i], "NOOFS")) o.noofs = 1;
+            if (!strcasecmp(argv[i], "GOURAUD")) o.gouraud = 1;
+            if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
             if (!strncasecmp(argv[i], "SC=", 3)) {   /* SC=x0,y0,x1,y1 */
                 unsigned a, b, c, e;
                 if (sscanf(argv[i] + 3, "%u,%u,%u,%u", &a, &b, &c, &e) == 4) {
