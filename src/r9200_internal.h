@@ -524,6 +524,7 @@ struct MesaDrawableImpl {
     W3D_Context   *w3d_ctx;
     int            w3d_active;
     int            w3d_locked;
+    int            w3d_has_z;   /* W3D_AllocZBuffer succeeded */
 #endif
     uint64_t       frame_count;
 };
