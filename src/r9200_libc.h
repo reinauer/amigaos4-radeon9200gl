@@ -78,6 +78,7 @@ extern int r9200_debug_level;
 extern int r9200_force_sw;
 extern int r9200_no_fastpath;
 extern int r9200_no_srgb;
+extern int r9200_r300_enable;   /* MESA_R9200_R300=1: native R300 backend */
 
 static inline uint8_t r9200_linear_to_srgb_u8(float linear)
 {

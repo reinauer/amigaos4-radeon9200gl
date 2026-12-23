@@ -79,7 +79,8 @@ const char *r9200_renderer_string(void)
         str_cat(s_renderer, sizeof(s_renderer), " (");
         str_cat(s_renderer, sizeof(s_renderer), r9200_chip->codename);
         str_cat(s_renderer, sizeof(s_renderer),
-                r9200_w3d_available() ? " / Warp3D + SW)" : " / Software)");
+                r9200_w3d_available() ? " / Warp3D + SW)" :
+                r9200_r300_available() ? " / R300 + SW)" : " / Software)");
     }
     return s_renderer;
 }
@@ -720,6 +721,12 @@ void r9200_glClear(GLbitfield mask)
     if (rt.is_default_fbo && rt.drawable && !r9200_force_sw) {
         if (r9200_w3d_clear(ctx, rt.drawable, mask))
             return;
+        /* R300: the colour buffer on the GPU, depth and stencil on the CPU */
+        if (rt.drawable->r300_active && r9200_r300_clear(ctx, rt.drawable, mask)) {
+            if (mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT))
+                r9200_sw_clear(ctx, &rt, mask & (GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT));
+            return;
+        }
     }
     if (rt.is_default_fbo && rt.drawable && rt.drawable->hw_dirty)
         r9200_w3d_sync_to_cpu(rt.drawable);

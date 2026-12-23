@@ -197,6 +197,7 @@ void r9200_drawable_sync_size(MesaDrawable d)
                   (long)d->width, (long)d->height, (long)nw, (long)nh);
         drawable_alloc_cpu(d, nw, nh);
         r9200_w3d_drawable_resize(d, nw, nh);
+        r9200_r300_drawable_resize(d);
     }
 }
 
@@ -292,7 +293,8 @@ MesaStatus r9200_create_window_drawable(struct Window *window, const struct TagI
         return MESA_STATUS_NO_MEMORY;
     }
 
-    r9200_w3d_drawable_init(d);
+    if (!r9200_w3d_drawable_init(d))
+        r9200_r300_drawable_init(d);
     R9200_LOG(1, "Created window drawable %ldx%ld (dbl=%ld)", (long)w, (long)h, (long)dbl);
     *out_drawable = d;
     return MESA_STATUS_OK;
@@ -336,7 +338,8 @@ MesaStatus r9200_create_bitmap_drawable(struct BitMap *bitmap, const struct TagI
         return MESA_STATUS_NO_MEMORY;
     }
 
-    r9200_w3d_drawable_init(d);
+    if (!r9200_w3d_drawable_init(d))
+        r9200_r300_drawable_init(d);
     *out_drawable = d;
     return MESA_STATUS_OK;
 }
@@ -372,6 +375,7 @@ MesaStatus r9200_destroy_drawable(MesaDrawable drawable)
 {
     if (!drawable) return MESA_STATUS_BAD_ARGUMENT;
     r9200_w3d_drawable_destroy(drawable);
+    r9200_r300_drawable_destroy(drawable);
     r9200_free(drawable->cpu_color);
     r9200_free(drawable->cpu_depth);
     r9200_free(drawable->cpu_stencil);
@@ -582,7 +586,7 @@ MesaStatus r9200_swap_buffers(MesaDrawable drawable)
 {
     if (!drawable) return MESA_STATUS_BAD_ARGUMENT;
 
-    if (!r9200_w3d_present(drawable)) {
+    if (!r9200_w3d_present(drawable) && !r9200_r300_present(drawable)) {
 #ifdef __amigaos4__
         /* Pure CPU fallback presentation via graphics.library WritePixelArray */
         if (drawable->cpu_color && IGraphics) {
@@ -733,6 +737,7 @@ static APTR libExpunge(struct LibraryManagerInterface *Self)
     IExec->Remove((struct Node *)base);
 
     r9200_w3d_global_shutdown();
+    r9200_r300_global_shutdown();
 
     if (s_global_mutex) {
         IExec->FreeSysObject(ASOT_MUTEX, s_global_mutex);
@@ -806,7 +811,8 @@ static struct Library *libInit(struct Library *lb, APTR seglist, struct Interfac
     r9200_srgb_init();
     r9200_env_init();
     r9200_chip_detect();
-    r9200_w3d_global_init();
+    if (!r9200_w3d_global_init())
+        r9200_r300_global_init();
 
     IExec->DebugPrintF("[mesa.r9200] %s", VSTRING);
     return (struct Library *)base;

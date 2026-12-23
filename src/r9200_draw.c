@@ -201,7 +201,7 @@ static R9200Texture *get_bound_sampler_tex(MesaContext ctx, R9200Program *prog, 
 }
 
 /* --------------------------------------------------------------------------
- * Dispatch transformed triangles to Warp3D R200 hardware or CPU fallback
+ * Dispatch transformed triangles to Warp3D (R200), the R300 backend, or the CPU
  * -------------------------------------------------------------------------- */
 
 static void submit_tris(MesaContext ctx, R9200RenderTarget *rt,
@@ -221,6 +221,16 @@ static void submit_tris(MesaContext ctx, R9200RenderTarget *rt,
     if (can_w3d && use_tex && tex) {
         if (tex->width > GL_MAX_TEXTURE_SIZE_R9200 || tex->height > GL_MAX_TEXTURE_SIZE_R9200)
             can_w3d = 0;
+    }
+
+    /* R300 (Radeon 9500-9800): the native backend, same conditions */
+    if (can_w3d && rt->drawable->r300_active) {
+        if (r9200_r300_draw_tris(ctx, rt->drawable, tex, samp,
+                                 verts, num_verts, tri_idx, num_tri_idx, use_tex)) {
+            ctx->hw_draws++;
+            return;
+        }
+        can_w3d = 0;
     }
 
     if (can_w3d) {
@@ -293,6 +303,11 @@ static void execute_draw(MesaContext ctx, GLenum mode,
             };
             uint32_t qi[6] = { 0, 1, 2, 0, 2, 3 };
             if (r9200_w3d_draw_tris(ctx, rt.drawable, src_tex, samp, q, 4, qi, 6, 1, 1, 1)) {
+                ctx->hw_draws++;
+                return;
+            }
+            if (rt.drawable->r300_active &&
+                r9200_r300_draw_tris(ctx, rt.drawable, src_tex, samp, q, 4, qi, 6, 1)) {
                 ctx->hw_draws++;
                 return;
             }

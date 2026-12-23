@@ -31,6 +31,7 @@ SRCS := \
 	src/r9200_fixed.c \
 	src/r9200_draw.c \
 	src/r9200_w3d.c \
+	src/r9200_r300.c \
 	src/r9200_swrast.c \
 	src/r9200_chip.c \
 	src/r9200_abi_gen.c

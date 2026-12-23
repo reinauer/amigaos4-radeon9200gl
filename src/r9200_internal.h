@@ -381,6 +381,12 @@ typedef struct R9200Texture {
     uint8_t *w3d_padded;    /* POT-padded RGBA8/ARGB8888 buffer for W3D_AllocTexObj */
     void    *w3d_tex;       /* W3D_Texture * on AmigaOS 4 */
     void    *w3d_owner_ctx; /* W3D_Context * that owns w3d_tex */
+    /* R300 backend: place in a drawable's texture heap (w3d_dirty doubles
+       as its stale flag; only one of the two backends runs) */
+    void    *r300_owner;    /* MesaDrawable whose heap holds it */
+    uint32_t r300_gen;      /* heap generation it was uploaded in */
+    uint32_t r300_off;      /* byte offset in the drawable's bitmap */
+    uint32_t r300_pitch;    /* in texels */
     uint64_t last_use_seq;
 } R9200Texture;
 
@@ -525,6 +531,16 @@ struct MesaDrawableImpl {
     int            w3d_active;
     int            w3d_locked;
 #endif
+    /* R300 backend (r9200_r300.c): hw_bitmap holds the colour buffer and,
+       below it, a texture heap */
+    int            r300_active;
+    int            r300_bpp;        /* 2 (RGB565) or 4 (ARGB8888) */
+    int            r300_tex_ok;     /* byte order known: textures on the GPU */
+    uint8_t        r300_perm[4];    /* CPU byte i -> texture component */
+    uint32_t       r300_heap_off;   /* heap start, bytes into hw_bitmap */
+    uint32_t       r300_heap_size;
+    uint32_t       r300_heap_used;
+    uint32_t       r300_heap_gen;
     uint64_t       frame_count;
 };
 
@@ -784,6 +800,21 @@ int  r9200_w3d_draw_tris(MesaContext ctx, MesaDrawable d,
 void r9200_w3d_sync_to_cpu(MesaDrawable d);
 void r9200_w3d_sync_from_cpu(MesaDrawable d);
 int  r9200_w3d_present(MesaDrawable d);
+
+/* Native R300 backend, Radeon 9500-9800 (r9200_r300.c) */
+int  r9200_r300_global_init(void);
+int  r9200_r300_available(void);
+void r9200_r300_global_shutdown(void);
+int  r9200_r300_drawable_init(MesaDrawable d);
+void r9200_r300_drawable_destroy(MesaDrawable d);
+void r9200_r300_drawable_resize(MesaDrawable d);
+void r9200_r300_sync_from_cpu(MesaDrawable d);
+void r9200_r300_sync_to_cpu(MesaDrawable d);
+int  r9200_r300_present(MesaDrawable d);
+int  r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask);
+int  r9200_r300_draw_tris(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sampler *samp,
+                          const R9200DrawVert *verts, int num_verts,
+                          const uint32_t *indices, int num_indices, int use_tex);
 
 /* Software rasterizer fallback (r9200_swrast.c) */
 void r9200_sw_clear(MesaContext ctx, R9200RenderTarget *rt, GLbitfield mask);

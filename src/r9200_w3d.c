@@ -309,6 +309,7 @@ static uint32 gl_blend_to_w3d(GLenum f)
 void r9200_w3d_sync_from_cpu(MesaDrawable d)
 {
     struct RastPort rp;
+    if (d && d->r300_active) { r9200_r300_sync_from_cpu(d); return; }
     if (!d || !d->w3d_active || !d->hw_bitmap || !d->cpu_color || !IGraphics) return;
     if (!d->cpu_dirty) return;
     IGraphics->InitRastPort(&rp);
@@ -322,6 +323,7 @@ void r9200_w3d_sync_from_cpu(MesaDrawable d)
 void r9200_w3d_sync_to_cpu(MesaDrawable d)
 {
     struct RastPort rp;
+    if (d && d->r300_active) { r9200_r300_sync_to_cpu(d); return; }
     if (!d || !d->w3d_active || !d->hw_bitmap || !d->cpu_color || !IGraphics) return;
     if (!d->hw_dirty) return;
     if (d->w3d_ctx && IWarp3D) {

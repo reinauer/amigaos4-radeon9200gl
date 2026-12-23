@@ -19,6 +19,7 @@ int r9200_debug_level = 0;
 int r9200_force_sw = 0;
 int r9200_no_fastpath = 0;
 int r9200_no_srgb = 0;
+int r9200_r300_enable = 0;
 
 /* --------------------------------------------------------------------------
  * Memory allocation (Exec AllocVecTags on OS4, malloc/free on host)
@@ -380,6 +381,9 @@ void r9200_env_init(void)
         if (IDOS->GetVar("MESA_R9200_NO_SRGB", buf, sizeof(buf), 0) > 0) {
             r9200_no_srgb = (buf[0] != '0');
         }
+        if (IDOS->GetVar("MESA_R9200_R300", buf, sizeof(buf), 0) > 0) {
+            r9200_r300_enable = (buf[0] != '0');
+        }
     }
 #else
     const char *e;
@@ -391,6 +395,8 @@ void r9200_env_init(void)
     if (e && *e) r9200_no_fastpath = atoi(e);
     e = getenv("MESA_R9200_NO_SRGB");
     if (e && *e) r9200_no_srgb = atoi(e);
+    e = getenv("MESA_R9200_R300");
+    if (e && *e) r9200_r300_enable = atoi(e);
 #endif
 }
 
