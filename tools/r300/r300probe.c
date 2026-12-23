@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -35,6 +35,11 @@
  *                        white unless GOURAUD; TEXLOC=n: its input vector
  *                        (default 2 with VS, 6 in the bypass); TEXDBG=1: no
  *                        texture lookup, the coordinate is output as colour;
+ *                        VIEWPORT: vertices in GL clip coordinates, mapped by
+ *                        the viewport transform; WSCALE=w: all of x,y,z,w
+ *                        times w; CLIPZ: clipping on, z from -0.5 to 3 across
+ *                        the quad, so the right 4/7 must be clipped away;
+ *                        ZRAMP: the same quad with clipping off (control);
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -140,7 +145,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp; float wscale; };
 
 /* the TEX texture: 8x8 RGB565 in spare rows (TROW..) of the target bitmap.
    (A second bitmap, allocated and locked while the first was locked, was in
@@ -380,8 +385,32 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         R(0x2180, 0);                        /* VAP_VTX_STATE_CNTL */
         R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG */
     }
+    if (o->vp) {
+        /* VIEWPORT: vertices in GL clip coordinates; NDC -1..1 maps onto the
+           64x64 bitmap with y up: x = ndc_x * 32 + 32, y = ndc_y * -32 + 32,
+           z = ndc_z * 0.5 + 0.5. The setup unit divides by W (XY_FMT, Z_FMT
+           off) and computes 1/W itself (W0_FMT on). */
+        R(0x20b0, 0x3fu | (1u << 10));       /* VAP_VTE_CNTL: scale and offset for x, y, z; W0 is W */
+        R(0x2098, fbits(W / 2.0f));          /* VAP_VPORT_XSCALE */
+        R(0x209c, fbits(W / 2.0f));          /* VAP_VPORT_XOFFSET */
+        R(0x20a0, fbits(-H / 2.0f));         /* VAP_VPORT_YSCALE */
+        R(0x20a4, fbits(H / 2.0f));          /* VAP_VPORT_YOFFSET */
+        R(0x20a8, fbits(0.5f));              /* VAP_VPORT_ZSCALE */
+        R(0x20ac, fbits(0.5f));              /* VAP_VPORT_ZOFFSET */
+    } else {
     R(0x20b0, (1u << 8) | (1u << 9));        /* VAP_VTE_CNTL: no viewport, xy and z final */
+    }
+    if (o->clipz) {
+        /* clipping on against the GL clip volume, no guard band (1.0) */
+        R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG: the VAP_GB_* are single-buffered */
+        R(0x2220, fbits(1.0f));              /* VAP_GB_VERT_CLIP_ADJ */
+        R(0x2224, fbits(1.0f));              /* VAP_GB_VERT_DISC_ADJ */
+        R(0x2228, fbits(1.0f));              /* VAP_GB_HORZ_CLIP_ADJ */
+        R(0x222c, fbits(1.0f));              /* VAP_GB_HORZ_DISC_ADJ */
+        R(0x221c, 0);                        /* VAP_CLIP_CNTL: clipping on, no user planes */
+    } else {
     R(0x221c, 1u << 16);                     /* VAP_CLIP_CNTL: no clipping */
+    }
     R(0x2090, 0x3);                          /* VAP_OUT_VTX_FMT_0: position, colour 0 */
     R(0x2094, o->tex ? 4 : 0);               /* VAP_OUT_VTX_FMT_1: texture 0 with 4 components, or none */
     const int nf = o->tex ? 12 : 8;          /* floats per vertex: xyzw, rgba (, strq) */
@@ -422,7 +451,17 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     for (int k = 0; k < nv; k++) {
         int i = ord[k];
         static const float ts[4] = { 0, 1, 1, 0 }, tt[4] = { 0, 0, 1, 1 };
-        uint32 v[12] = { fbits(vx[i]), fbits(vy[i]), fbits(0.0f), fbits(1.0f),
+        float pos[4] = { vx[i], vy[i], 0.0f, 1.0f };
+        if (o->vp) {
+            /* window -> GL clip coordinates; CLIPZ: z from -0.5 (left) to 3 (right) */
+            float w = o->wscale > 0 ? o->wscale : 1.0f;
+            float nz = o->zramp ? (vx[i] == X0 ? -0.5f : 3.0f) : 0.0f;
+            pos[0] = (vx[i] - W / 2.0f) / (W / 2.0f) * w;
+            pos[1] = (H / 2.0f - vy[i]) / (H / 2.0f) * w;
+            pos[2] = nz * w;
+            pos[3] = w;
+        }
+        uint32 v[12] = { fbits(pos[0]), fbits(pos[1]), fbits(pos[2]), fbits(pos[3]),
                          fbits(vc[i][0]), fbits(vc[i][1]), fbits(vc[i][2]), fbits(vc[i][3]),
                          fbits(ts[i]), fbits(tt[i]), fbits(0.0f), fbits(1.0f) };
         for (int j = 0; j < nf; j++) {
@@ -483,9 +522,16 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     /* expected colour of each pixel: interpolate at the pixel centre within
        its triangle of the fan (0,1,2 above the diagonal, 0,2,3 below), blend,
        compare channel by channel in RGB565 units */
-    int maxerr[3] = { 0, 0, 0 }, bad = 0, wx = -1, wy = -1;
+    int maxerr[3] = { 0, 0, 0 }, bad = 0, wx = -1, wy = -1, leaked = 0;
+    /* CLIPZ: z = -0.5 + 3.5 s crosses the far plane (1) at s = 1.5 / 3.5 */
+    float xclip = X0 + (X1 - X0) * (1.5f / 3.5f);
     for (int y = Y0; y < Y1; y++) for (int x = X0; x < X1; x++) {
         float cx = x + 0.5f, cy = y + 0.5f;
+        if (o->clipz && cx > xclip - 1.0f) {
+            /* beyond the far plane: must be untouched (within 1 pixel: either) */
+            if (cx > xclip + 1.0f && px[y * pitch + x] != marker) { if (!leaked++ && !bad) { wx = x; wy = y; } }
+            continue;
+        }
         int t1 = (cy - Y0) <= (cx - X0) ? 1 : 3;      /* second vertex of the triangle */
         int i0 = 0, i1 = t1, i2 = 2;
         float x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
@@ -527,6 +573,8 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         }
         if (badpx && !bad++) { wx = x; wy = y; }
     }
+    if (o->clipz) printf("clipping: far plane at x = %.2f; %d pixels drawn beyond it\n", xclip, leaked);
+    bad += leaked;
     printf("expected colours: max error r %d g %d b %d (of 31/63/31); %d pixels off by more than 1 (g 2)",
            maxerr[0], maxerr[1], maxerr[2], bad);
     if (bad) printf(", first at %d,%d", wx, wy);
@@ -580,6 +628,10 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
             if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
             if (!strcasecmp(argv[i], "TEX")) o.tex = 1;
+            if (!strcasecmp(argv[i], "VIEWPORT")) o.vp = 1;
+            if (!strcasecmp(argv[i], "CLIPZ")) { o.clipz = 1; o.zramp = 1; o.vp = 1; }
+            if (!strcasecmp(argv[i], "ZRAMP")) { o.zramp = 1; o.vp = 1; }   /* the CLIPZ quad, clipping off */
+            if (!strncasecmp(argv[i], "WSCALE=", 7)) o.wscale = (float)atof(argv[i] + 7);
             if (!strncasecmp(argv[i], "TEXLOC=", 7)) o.texloc = atoi(argv[i] + 7) & 31;
             if (!strncasecmp(argv[i], "TEXDBG=", 7)) o.texdbg = atoi(argv[i] + 7);
             if (!strncasecmp(argv[i], "VSDBG=", 6)) o.vsdbg = atoi(argv[i] + 6);
