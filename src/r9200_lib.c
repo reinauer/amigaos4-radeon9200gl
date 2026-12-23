@@ -25,7 +25,7 @@
 
 #define VERSION   1
 #define REVISION  2
-#define VSTRING   "mesa.library 1.2 (18.12.2026) [Radeon 9200 / Warp3D]\r\n"
+#define VSTRING   "mesa.library 1.2 (23.12.2026) [Radeon 9200-9800 / Warp3D + CPU]\r\n"
 
 struct ExecIFace      *IExec      = NULL;
 struct Library        *DOSBase    = NULL;
@@ -805,6 +805,7 @@ static struct Library *libInit(struct Library *lb, APTR seglist, struct Interfac
     r9200_memset(s_task_slots, 0, sizeof(s_task_slots));
     r9200_srgb_init();
     r9200_env_init();
+    r9200_chip_detect();
     r9200_w3d_global_init();
 
     IExec->DebugPrintF("[mesa.r9200] %s", VSTRING);

@@ -57,6 +57,47 @@ GLenum r9200_glGetError(void)
     return e;
 }
 
+/* "ATI Mobility Radeon 9600/9700 (RV350/RV360 / Software)" and
+   "OpenGL ES 3.0 Mesa 26.1.5 (Mobility Radeon 9600/9700)", made once from the
+   chip found at library init */
+static char s_renderer[96];
+static char s_version_es[96];
+static char s_version_gl[96];
+
+static void str_cat(char *dst, size_t cap, const char *src)
+{
+    size_t n = r9200_strlen(dst);
+    while (*src && n + 1 < cap) dst[n++] = *src++;
+    dst[n] = 0;
+}
+
+const char *r9200_renderer_string(void)
+{
+    s_renderer[0] = 0;
+    str_cat(s_renderer, sizeof(s_renderer), r9200_chip->name);
+    if (r9200_chip->family != R9200_FAMILY_NONE) {
+        str_cat(s_renderer, sizeof(s_renderer), " (");
+        str_cat(s_renderer, sizeof(s_renderer), r9200_chip->codename);
+        str_cat(s_renderer, sizeof(s_renderer),
+                r9200_w3d_available() ? " / Warp3D + SW)" : " / Software)");
+    }
+    return s_renderer;
+}
+
+const char *r9200_version_string(int desktop_gl)
+{
+    char *buf = desktop_gl ? s_version_gl : s_version_es;
+    const char *name = r9200_chip->name;
+    if (name[0] == 'A' && name[1] == 'T' && name[2] == 'I' && name[3] == ' ')
+        name += 4;
+    buf[0] = 0;
+    str_cat(buf, 96, desktop_gl ? "3.3 (Compatibility Profile) Mesa 26.1.5 ("
+                                : "OpenGL ES 3.0 Mesa 26.1.5 (");
+    str_cat(buf, 96, name);
+    str_cat(buf, 96, ")");
+    return buf;
+}
+
 const GLubyte *r9200_glGetString(GLenum name)
 {
     MesaContext ctx = r9200_get_current_ctx();
@@ -64,13 +105,9 @@ const GLubyte *r9200_glGetString(GLenum name)
         case GL_VENDOR:
             return (const GLubyte *)"amigaos4-radeon9200gl";
         case GL_RENDERER:
-            if (r9200_force_sw)
-                return (const GLubyte *)"ATI Radeon 9200 (RV280 / Software Fallback)";
-            return (const GLubyte *)"ATI Radeon 9200 (RV280 / Warp3D + SW)";
+            return (const GLubyte *)r9200_renderer_string();
         case GL_VERSION:
-            if (ctx && ctx->api == MESA_API_OPENGL)
-                return (const GLubyte *)"3.3 (Compatibility Profile) Mesa 26.1.5 (Radeon 9200)";
-            return (const GLubyte *)"OpenGL ES 3.0 Mesa 26.1.5 (Radeon 9200)";
+            return (const GLubyte *)r9200_version_string(ctx && ctx->api == MESA_API_OPENGL);
         case GL_SHADING_LANGUAGE_VERSION:
             if (ctx && ctx->api == MESA_API_OPENGL)
                 return (const GLubyte *)"3.30";

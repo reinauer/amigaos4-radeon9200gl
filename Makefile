@@ -32,6 +32,7 @@ SRCS := \
 	src/r9200_draw.c \
 	src/r9200_w3d.c \
 	src/r9200_swrast.c \
+	src/r9200_chip.c \
 	src/r9200_abi_gen.c
 
 OBJS := $(patsubst src/%.c,build/%.o,$(SRCS))
@@ -78,6 +79,11 @@ test: gen
 	@mkdir -p build
 	$(HOST_CC) $(HOST_CFLAGS) -o build/test_host $(SRCS) tests/test_host.c
 	./build/test_host
+
+bench: gen
+	@mkdir -p build
+	$(HOST_CC) $(HOST_CFLAGS) -o build/bench_swrast $(SRCS) tests/bench_swrast.c
+	./build/bench_swrast
 
 clean:
 	rm -rf build src/r9200_abi_gen.c src/r9200_abi_gen.h

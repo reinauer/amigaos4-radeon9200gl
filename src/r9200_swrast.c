@@ -263,6 +263,265 @@ static inline float edge_fn(float ax, float ay, float bx, float by, float px, fl
     return (px - ax) * (by - ay) - (py - ay) * (bx - ax);
 }
 
+/* --------------------------------------------------------------------------
+ * Integer fast path
+ *
+ * The float path converts float to int about ten times per pixel; on a G4
+ * every conversion goes through memory (fctiwz, store, load) and stalls.
+ * For the common case (no perspective, no depth test, no blending or the two
+ * egui blend modes, CLAMP_TO_EDGE texture, all colour channels written) the
+ * colour and texture coordinates are stepped in 16.16 fixed point instead and
+ * the pixel maths is done on integers. Coverage uses the same float edge
+ * functions as the float path, so the same pixels are drawn; colours can
+ * differ from it by about one step in 255.
+ * -------------------------------------------------------------------------- */
+
+enum { FB_NONE = 0, FB_PREMUL, FB_ALPHA };
+
+typedef struct FastDraw {
+    int      blend;        /* FB_* */
+    int      tex;          /* 1 = modulate by the texture */
+    int      nearest;      /* texture magnification filter is GL_NEAREST */
+    int      gamma_to_lin; /* egui linear framebuffer: sRGB colour -> linear */
+    const uint8_t *texels;
+    int      tw, th;
+} FastDraw;
+
+/* x / 255 rounded, exact for 0 <= x <= 65535 */
+static inline int div255(int x)
+{
+    x += 128;
+    return (x + (x >> 8)) >> 8;
+}
+
+static inline int clamp255(int v)
+{
+    if (v < 0) return 0;
+    if (v > 255) return 255;
+    return v;
+}
+
+static int fast_draw_setup(MesaContext ctx, const R9200RenderTarget *rt,
+                           const R9200Texture *tex, const R9200Sampler *samp,
+                           int use_tex, int conv_gamma_to_linear, int conv_linear_to_srgb,
+                           FastDraw *fd)
+{
+    if (conv_linear_to_srgb) return 0;
+    if (!ctx->color_mask[0] || !ctx->color_mask[1] || !ctx->color_mask[2] || !ctx->color_mask[3])
+        return 0;
+    if (ctx->depth_test && rt->depth) return 0;
+
+    fd->blend = FB_NONE;
+    if (ctx->blend_enabled) {
+        if (ctx->blend_eq_rgb != GL_FUNC_ADD || ctx->blend_eq_alpha != GL_FUNC_ADD ||
+            ctx->blend_dst_rgb != GL_ONE_MINUS_SRC_ALPHA)
+            return 0;
+        if (ctx->blend_src_rgb == GL_ONE)            fd->blend = FB_PREMUL;
+        else if (ctx->blend_src_rgb == GL_SRC_ALPHA) fd->blend = FB_ALPHA;
+        else return 0;
+    }
+
+    fd->tex = 0;
+    fd->nearest = 0;
+    fd->texels = NULL;
+    fd->tw = fd->th = 0;
+    if (use_tex && tex && tex->rgba) {
+        GLenum ws  = samp ? samp->wrap_s : tex->wrap_s;
+        GLenum wt  = samp ? samp->wrap_t : tex->wrap_t;
+        GLenum mag = samp ? samp->mag_filter : tex->mag_filter;
+        if (ws != GL_CLAMP_TO_EDGE || wt != GL_CLAMP_TO_EDGE) return 0;
+        if (tex->width < 1 || tex->height < 1 || tex->width > 8192 || tex->height > 8192)
+            return 0;
+        fd->tex = 1;
+        fd->nearest = (mag == GL_NEAREST);
+        fd->texels = tex->rgba;
+        fd->tw = tex->width;
+        fd->th = tex->height;
+    }
+    fd->gamma_to_lin = conv_gamma_to_linear;
+    return 1;
+}
+
+static inline int fixf(float f, float scale) { return (int)(f * scale); }
+
+/* One texel fetch at 16.16 texel coordinates (already minus half a texel
+   for bilinear), clamped to the edge */
+static inline void sample_fixed(const FastDraw *fd, int cu, int cv,
+                                int *t0, int *t1, int *t2, int *t3)
+{
+    const int tw = fd->tw, th = fd->th;
+    const uint8_t *tx = fd->texels;
+    if (fd->nearest) {
+        int sx = cu >> 16, sy = cv >> 16;
+        if (sx < 0) sx = 0; else if (sx >= tw) sx = tw - 1;
+        if (sy < 0) sy = 0; else if (sy >= th) sy = th - 1;
+        const uint8_t *p = tx + ((size_t)sy * (size_t)tw + (size_t)sx) * 4;
+        *t0 = p[0]; *t1 = p[1]; *t2 = p[2]; *t3 = p[3];
+        return;
+    }
+    int x0 = cu >> 16, y0 = cv >> 16;
+    int fx = (cu >> 8) & 0xff, fy = (cv >> 8) & 0xff;
+    int x1 = x0 + 1, y1 = y0 + 1;
+    if (x0 < 0) x0 = 0; else if (x0 >= tw) x0 = tw - 1;
+    if (x1 < 0) x1 = 0; else if (x1 >= tw) x1 = tw - 1;
+    if (y0 < 0) y0 = 0; else if (y0 >= th) y0 = th - 1;
+    if (y1 < 0) y1 = 0; else if (y1 >= th) y1 = th - 1;
+    const uint8_t *r0 = tx + (size_t)y0 * (size_t)tw * 4;
+    const uint8_t *r1 = tx + (size_t)y1 * (size_t)tw * 4;
+    const uint8_t *p00 = r0 + x0 * 4, *p10 = r0 + x1 * 4;
+    const uint8_t *p01 = r1 + x0 * 4, *p11 = r1 + x1 * 4;
+    int w11 = fx * fy;                    /* the four weights sum to 65536 */
+    int w10 = (fx << 8) - w11;
+    int w01 = (fy << 8) - w11;
+    int w00 = 65536 - (fx << 8) - (fy << 8) + w11;
+    *t0 = (p00[0] * w00 + p10[0] * w10 + p01[0] * w01 + p11[0] * w11 + 32768) >> 16;
+    *t1 = (p00[1] * w00 + p10[1] * w10 + p01[1] * w01 + p11[1] * w11 + 32768) >> 16;
+    *t2 = (p00[2] * w00 + p10[2] * w10 + p01[2] * w01 + p11[2] * w11 + 32768) >> 16;
+    *t3 = (p00[3] * w00 + p10[3] * w10 + p01[3] * w01 + p11[3] * w11 + 32768) >> 16;
+}
+
+/* Source colour of a pixel: 16.16 vertex colour times texel, then the egui
+   sRGB -> linear step when asked */
+static inline void shade_fixed(const FastDraw *fd, int cr, int cg, int cb, int ca,
+                               int t0, int t1, int t2, int t3,
+                               int *r, int *g, int *b, int *a)
+{
+    int rr = clamp255((cr + 32768) >> 16);
+    int gg = clamp255((cg + 32768) >> 16);
+    int bb = clamp255((cb + 32768) >> 16);
+    int aa = clamp255((ca + 32768) >> 16);
+    if (fd->tex) {
+        rr = div255(rr * t0); gg = div255(gg * t1);
+        bb = div255(bb * t2); aa = div255(aa * t3);
+    }
+    if (fd->gamma_to_lin) {
+        rr = r9200_srgb8_to_lin8[rr];
+        gg = r9200_srgb8_to_lin8[gg];
+        bb = r9200_srgb8_to_lin8[bb];
+    }
+    *r = rr; *g = gg; *b = bb; *a = aa;
+}
+
+/* Draws one triangle, already sorted so that its area is positive. Returns 0
+   (drawing nothing) when the triangle has to go to the float path. */
+static int fast_tri(const FastDraw *fd, R9200RenderTarget *rt,
+                    const R9200DrawVert *v0, const R9200DrawVert *v1, const R9200DrawVert *v2,
+                    float inv_area, int minx, int miny, int maxx, int maxy)
+{
+    const R9200DrawVert *vv[3] = { v0, v1, v2 };
+    for (int i = 0; i < 3; i++) {
+        const R9200DrawVert *p = vv[i];
+        if (!(p->r >= 0.0f && p->r <= 1.0f && p->g >= 0.0f && p->g <= 1.0f &&
+              p->b >= 0.0f && p->b <= 1.0f && p->a >= 0.0f && p->a <= 1.0f))
+            return 0;
+    }
+
+    float e0_dx = v2->y - v1->y, e0_dy = v1->x - v2->x;
+    float e1_dx = v0->y - v2->y, e1_dy = v2->x - v0->x;
+    float e2_dx = v1->y - v0->y, e2_dy = v0->x - v1->x;
+
+    float px0 = (float)minx + 0.5f;
+    float py0 = (float)miny + 0.5f;
+    float w0_row = edge_fn(v1->x, v1->y, v2->x, v2->y, px0, py0);
+    float w1_row = edge_fn(v2->x, v2->y, v0->x, v0->y, px0, py0);
+    float w2_row = edge_fn(v0->x, v0->y, v1->x, v1->y, px0, py0);
+
+    /* Barycentric weights at the first pixel centre and their steps */
+    float b0 = w0_row * inv_area, b1 = w1_row * inv_area, b2 = w2_row * inv_area;
+    float bx0 = e0_dx * inv_area, bx1 = e1_dx * inv_area, bx2 = e2_dx * inv_area;
+    float by0 = e0_dy * inv_area, by1 = e1_dy * inv_area, by2 = e2_dy * inv_area;
+
+    /* Attributes: r g b a in 0..255, u v in texel units minus half a texel */
+    float a_start[6], a_dx[6], a_dy[6];
+    const float cs = 255.0f;
+    float tws = (float)fd->tw, ths = (float)fd->th;
+#define ATTR(k, field, sc, off) \
+    a_start[k] = (b0 * v0->field + b1 * v1->field + b2 * v2->field) * (sc) - (off); \
+    a_dx[k]    = (bx0 * v0->field + bx1 * v1->field + bx2 * v2->field) * (sc); \
+    a_dy[k]    = (by0 * v0->field + by1 * v1->field + by2 * v2->field) * (sc);
+    ATTR(0, r, cs, 0.0f)
+    ATTR(1, g, cs, 0.0f)
+    ATTR(2, b, cs, 0.0f)
+    ATTR(3, a, cs, 0.0f)
+    int nattr = 4;
+    if (fd->tex) {
+        ATTR(4, u, tws, fd->nearest ? 0.0f : 0.5f)
+        ATTR(5, v, ths, fd->nearest ? 0.0f : 0.5f)
+        nattr = 6;
+    }
+#undef ATTR
+
+    /* Everything in 16.16; refuse when a value over the box could overflow */
+    const float lim = 16000.0f;
+    float spanx = (float)(maxx - minx), spany = (float)(maxy - miny);
+    int s[6], dx[6], dy[6];
+    for (int k = 0; k < nattr; k++) {
+        float hi = r9200_fabsf(a_start[k]) + r9200_fabsf(a_dx[k]) * spanx + r9200_fabsf(a_dy[k]) * spany;
+        if (!(hi < lim)) return 0;
+        s[k]  = fixf(a_start[k], 65536.0f);
+        dx[k] = fixf(a_dx[k], 65536.0f);
+        dy[k] = fixf(a_dy[k], 65536.0f);
+    }
+    for (int k = nattr; k < 6; k++) s[k] = dx[k] = dy[k] = 0;
+
+    /* egui panels: one texel (the atlas's white one) and often one colour for
+       the whole triangle; then sample, and maybe shade, only once */
+    int const_tex = fd->tex && !dx[4] && !dy[4] && !dx[5] && !dy[5];
+    int const_col = !dx[0] && !dy[0] && !dx[1] && !dy[1] &&
+                    !dx[2] && !dy[2] && !dx[3] && !dy[3];
+    int ct0 = 255, ct1 = 255, ct2 = 255, ct3 = 255;
+    if (const_tex)
+        sample_fixed(fd, s[4], s[5], &ct0, &ct1, &ct2, &ct3);
+    int const_src = const_col && (const_tex || !fd->tex);
+    int k0 = 0, k1 = 0, k2 = 0, k3 = 0;
+    if (const_src)
+        shade_fixed(fd, s[0], s[1], s[2], s[3], ct0, ct1, ct2, ct3, &k0, &k1, &k2, &k3);
+
+    for (int y = miny; y < maxy; y++) {
+        float w0 = w0_row, w1 = w1_row, w2 = w2_row;
+        uint8_t *row = rt->rgba + ((size_t)y * (size_t)rt->width + (size_t)minx) * 4;
+        int cr = s[0], cg = s[1], cb = s[2], ca = s[3], cu = s[4], cv = s[5];
+
+        for (int x = minx; x < maxx; x++, row += 4) {
+            if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
+                int r, g, b, a;
+                if (const_src) {
+                    r = k0; g = k1; b = k2; a = k3;
+                } else {
+                    int t0 = ct0, t1 = ct1, t2 = ct2, t3 = ct3;
+                    if (fd->tex && !const_tex)
+                        sample_fixed(fd, cu, cv, &t0, &t1, &t2, &t3);
+                    shade_fixed(fd, cr, cg, cb, ca, t0, t1, t2, t3, &r, &g, &b, &a);
+                }
+
+                if (fd->blend == FB_NONE) {
+                    row[0] = (uint8_t)r; row[1] = (uint8_t)g;
+                    row[2] = (uint8_t)b; row[3] = (uint8_t)a;
+                } else {
+                    int ia = 255 - a;
+                    int sr = r, sg = g, sb = b;
+                    if (fd->blend == FB_ALPHA) {
+                        sr = div255(r * a); sg = div255(g * a); sb = div255(b * a);
+                    }
+                    int o0 = sr + div255(row[0] * ia);
+                    int o1 = sg + div255(row[1] * ia);
+                    int o2 = sb + div255(row[2] * ia);
+                    int o3 = a  + div255(row[3] * ia);
+                    row[0] = (uint8_t)(o0 > 255 ? 255 : o0);
+                    row[1] = (uint8_t)(o1 > 255 ? 255 : o1);
+                    row[2] = (uint8_t)(o2 > 255 ? 255 : o2);
+                    row[3] = (uint8_t)(o3 > 255 ? 255 : o3);
+                }
+            }
+            w0 += e0_dx; w1 += e1_dx; w2 += e2_dx;
+            cr += dx[0]; cg += dx[1]; cb += dx[2]; ca += dx[3]; cu += dx[4]; cv += dx[5];
+        }
+        w0_row += e0_dy; w1_row += e1_dy; w2_row += e2_dy;
+        for (int k = 0; k < 6; k++) s[k] += dy[k];
+    }
+    return 1;
+}
+
 void r9200_sw_draw_tris(MesaContext ctx, R9200RenderTarget *rt,
                         R9200Texture *tex, R9200Sampler *samp,
                         const R9200DrawVert *verts, int num_verts,
@@ -278,6 +537,11 @@ void r9200_sw_draw_tris(MesaContext ctx, R9200RenderTarget *rt,
     if (cx0 >= cx1 || cy0 >= cy1) return;
 
     tri_count = is_indexed ? (num_indices / 3) : (num_verts / 3);
+
+    FastDraw fd;
+    int fast = !r9200_no_fastpath &&
+               fast_draw_setup(ctx, rt, tex, samp, use_tex,
+                               conv_gamma_to_linear, conv_linear_to_srgb, &fd);
 
     for (int t = 0; t < tri_count; t++) {
         uint32_t i0 = is_indexed ? indices[t * 3 + 0] : (uint32_t)(t * 3 + 0);
@@ -325,6 +589,14 @@ void r9200_sw_draw_tris(MesaContext ctx, R9200RenderTarget *rt,
         if (maxy > cy1) maxy = cy1;
         if (minx >= maxx || miny >= maxy) continue;
 
+        int persp = (r9200_fabsf(v0->inv_w - 1.0f) > 1e-4f ||
+                     r9200_fabsf(v1->inv_w - 1.0f) > 1e-4f ||
+                     r9200_fabsf(v2->inv_w - 1.0f) > 1e-4f);
+
+        if (fast && !persp &&
+            fast_tri(&fd, rt, v0, v1, v2, inv_area, minx, miny, maxx, maxy))
+            continue;
+
         /* Edge function increments */
         float e0_dx = v2->y - v1->y, e0_dy = v1->x - v2->x;
         float e1_dx = v0->y - v2->y, e1_dy = v2->x - v0->x;
@@ -335,10 +607,6 @@ void r9200_sw_draw_tris(MesaContext ctx, R9200RenderTarget *rt,
         float w0_row = edge_fn(v1->x, v1->y, v2->x, v2->y, px0, py0);
         float w1_row = edge_fn(v2->x, v2->y, v0->x, v0->y, px0, py0);
         float w2_row = edge_fn(v0->x, v0->y, v1->x, v1->y, px0, py0);
-
-        int persp = (r9200_fabsf(v0->inv_w - 1.0f) > 1e-4f ||
-                     r9200_fabsf(v1->inv_w - 1.0f) > 1e-4f ||
-                     r9200_fabsf(v2->inv_w - 1.0f) > 1e-4f);
 
         for (int y = miny; y < maxy; y++) {
             float w0 = w0_row, w1 = w1_row, w2 = w2_row;

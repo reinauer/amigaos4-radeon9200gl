@@ -73,6 +73,18 @@ Set via SetEnv (or save in ENVARC:):
 - MESA_R9200_NO_SRGB=1
   Skip linear <-> sRGB LUT conversion for additional speed.
 
+- MESA_R9200_NO_FAST=1
+  Use only the float CPU rasterizer (turns off the integer fast path).
+
+
+Radeon 9500-9800
+----------------
+
+Warp3D in AmigaOS 4.1 FE has no driver for the R300 family (Radeon
+9500 to 9800, Mobility Radeon 9600/9700 in the PowerBook G4).
+mesa.library recognises these chips and draws everything with its CPU
+rasterizer; GL_RENDERER then ends in "/ Software)".
+
 
 Source Code
 -----------

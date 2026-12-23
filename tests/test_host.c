@@ -368,6 +368,30 @@ static void test_fixed_function(MesaDrawable drawable)
     printf("[PASS] test_fixed_function (center=(%u,%u,%u))\n", px[0], px[1], px[2]);
 }
 
+static void test_chip_names(void)
+{
+    /* PowerBook G4 15"/17": Mobility Radeon 9600/9700, no Warp3D driver */
+    r9200_chip_set(0x4E50);
+    assert(r9200_chip->family == R9200_FAMILY_R300);
+    assert(strcmp(r9200_renderer_string(), "ATI Mobility Radeon 9600/9700 (RV350/RV360 / Software)") == 0);
+    assert(strcmp(r9200_version_string(0), "OpenGL ES 3.0 Mesa 26.1.5 (Mobility Radeon 9600/9700)") == 0);
+    assert(strncmp(r9200_version_string(1), "3.3 (Compatibility Profile) Mesa 26.1.5 (", 41) == 0);
+
+    /* Mac mini G4: Radeon 9200 (host build has no Warp3D) */
+    r9200_chip_set(0x5962);
+    assert(r9200_chip->family == R9200_FAMILY_R200);
+    assert(strcmp(r9200_renderer_string(), "ATI Radeon 9200 (RV280 / Software)") == 0);
+
+    /* an ATI chip not in the table */
+    r9200_chip_set(0x5B60);
+    assert(r9200_chip->family == R9200_FAMILY_OTHER);
+    assert(strcmp(r9200_chip->name, "ATI Radeon (1002:5b60)") == 0);
+
+    r9200_chip_set(0);
+    assert(strcmp(r9200_renderer_string(), "Software Rasterizer") == 0);
+    printf("[PASS] test_chip_names\n");
+}
+
 int main(void)
 {
     MesaDrawable drawable = NULL;
@@ -375,6 +399,7 @@ int main(void)
 
     r9200_srgb_init();
     test_proc_lookup();
+    test_chip_names();
 
     assert(r9200_create_host_drawable(64, 64, &drawable) == MESA_STATUS_OK);
     assert(r9200_create_context(drawable, NULL, &ctx) == MESA_STATUS_OK);

@@ -17,6 +17,7 @@ extern struct DOSIFace *IDOS;
 
 int r9200_debug_level = 0;
 int r9200_force_sw = 0;
+int r9200_no_fastpath = 0;
 int r9200_no_srgb = 0;
 
 /* --------------------------------------------------------------------------
@@ -226,33 +227,9 @@ int   memcmp(const void *a, const void *b, size_t n) { return r9200_memcmp(a, b,
 
 typedef union { float f; uint32_t u; } f32_u;
 
-float r9200_fabsf(float x)
-{
-    f32_u v; v.f = x; v.u &= 0x7FFFFFFFu; return v.f;
-}
 
-float r9200_floorf(float x)
-{
-    int32_t i = (int32_t)x;
-    float f = (float)i;
-    if (x < f) return f - 1.0f;
-    return f;
-}
 
-float r9200_ceilf(float x)
-{
-    int32_t i = (int32_t)x;
-    float f = (float)i;
-    if (x > f) return f + 1.0f;
-    return f;
-}
 
-float r9200_clampf(float x, float lo, float hi)
-{
-    if (x < lo) return lo;
-    if (x > hi) return hi;
-    return x;
-}
 
 float r9200_sqrtf(float x)
 {
@@ -351,9 +328,9 @@ float r9200_powf(float base, float exp)
  * Fast sRGB <-> linear LUTs
  * -------------------------------------------------------------------------- */
 
-static uint8_t s_lin12_to_srgb8[4096];
-static uint8_t s_srgb8_to_lin8[256];
-static float   s_srgb8_to_linf[256];
+uint8_t r9200_lin12_to_srgb8[4096];
+uint8_t r9200_srgb8_to_lin8[256];
+float   r9200_srgb8_to_linf[256];
 static int     s_srgb_ready = 0;
 
 void r9200_srgb_init(void)
@@ -366,39 +343,21 @@ void r9200_srgb_init(void)
         if (c <= 0.0031308f) s = 12.92f * c;
         else s = 1.055f * r9200_powf(c, 1.0f / 2.4f) - 0.055f;
         int iv = (int)(r9200_clampf(s, 0.0f, 1.0f) * 255.0f + 0.5f);
-        s_lin12_to_srgb8[i] = (uint8_t)iv;
+        r9200_lin12_to_srgb8[i] = (uint8_t)iv;
     }
     for (i = 0; i < 256; i++) {
         float s = (float)i / 255.0f;
         float c;
         if (s <= 0.04045f) c = s / 12.92f;
         else c = r9200_powf((s + 0.055f) / 1.055f, 2.4f);
-        s_srgb8_to_linf[i] = r9200_clampf(c, 0.0f, 1.0f);
-        s_srgb8_to_lin8[i] = (uint8_t)(s_srgb8_to_linf[i] * 255.0f + 0.5f);
+        r9200_srgb8_to_linf[i] = r9200_clampf(c, 0.0f, 1.0f);
+        r9200_srgb8_to_lin8[i] = (uint8_t)(r9200_srgb8_to_linf[i] * 255.0f + 0.5f);
     }
     s_srgb_ready = 1;
 }
 
-uint8_t r9200_linear_to_srgb_u8(float linear)
-{
-    int idx;
-    if (linear <= 0.0f) return 0;
-    if (linear >= 1.0f) return 255;
-    idx = (int)(linear * 4095.0f + 0.5f);
-    if (idx < 0) idx = 0;
-    if (idx > 4095) idx = 4095;
-    return s_lin12_to_srgb8[idx];
-}
 
-uint8_t r9200_srgb_to_linear_u8(uint8_t srgb)
-{
-    return s_srgb8_to_lin8[srgb];
-}
 
-float r9200_srgb_u8_to_linear_f(uint8_t srgb)
-{
-    return s_srgb8_to_linf[srgb];
-}
 
 /* --------------------------------------------------------------------------
  * Diagnostics & Environment
@@ -415,6 +374,9 @@ void r9200_env_init(void)
         if (IDOS->GetVar("MESA_R9200_SW", buf, sizeof(buf), 0) > 0) {
             r9200_force_sw = (buf[0] != '0');
         }
+        if (IDOS->GetVar("MESA_R9200_NO_FAST", buf, sizeof(buf), 0) > 0) {
+            r9200_no_fastpath = (buf[0] != '0');
+        }
         if (IDOS->GetVar("MESA_R9200_NO_SRGB", buf, sizeof(buf), 0) > 0) {
             r9200_no_srgb = (buf[0] != '0');
         }
@@ -425,6 +387,8 @@ void r9200_env_init(void)
     if (e && *e) r9200_debug_level = atoi(e);
     e = getenv("MESA_R9200_SW");
     if (e && *e) r9200_force_sw = atoi(e);
+    e = getenv("MESA_R9200_NO_FAST");
+    if (e && *e) r9200_no_fastpath = atoi(e);
     e = getenv("MESA_R9200_NO_SRGB");
     if (e && *e) r9200_no_srgb = atoi(e);
 #endif

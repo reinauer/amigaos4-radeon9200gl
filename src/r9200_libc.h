@@ -29,9 +29,6 @@ char  *r9200_strncpy(char *dst, const char *src, size_t n);
 char  *r9200_strdup(const char *s);
 
 /* Compact float math (IEEE-754 single precision, no libm dependency) */
-float r9200_fabsf(float x);
-float r9200_floorf(float x);
-float r9200_ceilf(float x);
 float r9200_sqrtf(float x);
 float r9200_sinf(float x);
 float r9200_cosf(float x);
@@ -39,18 +36,69 @@ float r9200_tanf(float x);
 float r9200_powf(float base, float exp);
 float r9200_exp2f(float x);
 float r9200_log2f(float x);
-float r9200_clampf(float x, float lo, float hi);
+
+/* Called per pixel by the CPU rasterizer: inline, so no call per channel */
+static inline float r9200_fabsf(float x)
+{
+    union { float f; uint32_t u; } v;
+    v.f = x; v.u &= 0x7FFFFFFFu; return v.f;
+}
+
+static inline float r9200_floorf(float x)
+{
+    int32_t i = (int32_t)x;
+    float f = (float)i;
+    if (x < f) return f - 1.0f;
+    return f;
+}
+
+static inline float r9200_ceilf(float x)
+{
+    int32_t i = (int32_t)x;
+    float f = (float)i;
+    if (x > f) return f + 1.0f;
+    return f;
+}
+
+static inline float r9200_clampf(float x, float lo, float hi)
+{
+    if (x < lo) return lo;
+    if (x > hi) return hi;
+    return x;
+}
 
 /* Fast sRGB <-> linear 8-bit/float LUTs (initialized once at libInit) */
 void  r9200_srgb_init(void);
-uint8_t r9200_linear_to_srgb_u8(float linear);
-uint8_t r9200_srgb_to_linear_u8(uint8_t srgb);
-float   r9200_srgb_u8_to_linear_f(uint8_t srgb);
+extern uint8_t r9200_lin12_to_srgb8[4096];
+extern uint8_t r9200_srgb8_to_lin8[256];
+extern float   r9200_srgb8_to_linf[256];
 
 /* Logging & environment variables */
 extern int r9200_debug_level;
 extern int r9200_force_sw;
+extern int r9200_no_fastpath;
 extern int r9200_no_srgb;
+
+static inline uint8_t r9200_linear_to_srgb_u8(float linear)
+{
+    int idx;
+    if (linear <= 0.0f) return 0;
+    if (linear >= 1.0f) return 255;
+    idx = (int)(linear * 4095.0f + 0.5f);
+    if (idx < 0) idx = 0;
+    if (idx > 4095) idx = 4095;
+    return r9200_lin12_to_srgb8[idx];
+}
+
+static inline uint8_t r9200_srgb_to_linear_u8(uint8_t srgb)
+{
+    return r9200_srgb8_to_lin8[srgb];
+}
+
+static inline float r9200_srgb_u8_to_linear_f(uint8_t srgb)
+{
+    return r9200_srgb8_to_linf[srgb];
+}
 
 void r9200_log(const char *fmt, ...);
 void r9200_env_init(void);

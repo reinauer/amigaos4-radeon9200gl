@@ -46,6 +46,13 @@ int r9200_w3d_global_init(void)
         R9200_LOG(1, "Warp3D disabled by MESA_R9200_SW=1");
         return 0;
     }
+    if (r9200_chip->family == R9200_FAMILY_R300) {
+        /* FE has no Warp3D driver for the 9500-9800 family; W3D_R200 still
+           reports 3D hardware, but every context would fail */
+        R9200_LOG(1, "no Warp3D driver for the %s (%s); using the CPU rasterizer",
+                  r9200_chip->name, r9200_chip->codename);
+        return 0;
+    }
     Warp3DBase = IExec->OpenLibrary("Warp3D.library", 5);
     if (!Warp3DBase) {
         R9200_LOG(1, "Warp3D.library v5+ not found; using CPU rasterizer");
@@ -70,6 +77,11 @@ int r9200_w3d_global_init(void)
     R9200_LOG(1, "Warp3D.library v5 initialized (3D HW available, flags=0x%lx)",
               (unsigned long)drv);
     return 1;
+}
+
+int r9200_w3d_available(void)
+{
+    return IWarp3D != NULL && !r9200_force_sw;
 }
 
 void r9200_w3d_global_shutdown(void)
@@ -107,6 +119,14 @@ int r9200_w3d_drawable_init(MesaDrawable d)
             mode_id = IGraphics->GetVPModeID(&wb->ViewPort);
             IIntuition->UnlockPubScreen(NULL, wb);
         }
+    }
+
+    /* No driver for this screen mode: don't allocate a VRAM bitmap that
+       W3D_CreateContext would refuse anyway */
+    if (mode_id != INVALID_ID && !IWarp3D->W3D_TestMode(mode_id)) {
+        R9200_LOG(1, "Warp3D has no driver for screen mode 0x%lx; using the CPU rasterizer",
+                  (unsigned long)mode_id);
+        return 0;
     }
 
     uint32 depth = IGraphics->GetBitMapAttr(friend_bm, BMA_DEPTH);
@@ -525,6 +545,7 @@ int r9200_w3d_present(MesaDrawable d)
 #else /* Host stubs for unit testing */
 
 int  r9200_w3d_global_init(void) { return 0; }
+int  r9200_w3d_available(void) { return 0; }
 void r9200_w3d_global_shutdown(void) {}
 int  r9200_w3d_drawable_init(MesaDrawable d) { (void)d; return 0; }
 void r9200_w3d_drawable_resize(MesaDrawable d, int w, int h) { (void)d; (void)w; (void)h; }

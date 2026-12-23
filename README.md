@@ -45,6 +45,20 @@ However, the Craft suite rasterizes document pages on the CPU (`vello_cpu` / `ti
    - Allocates an offscreen VRAM `BitMap` per window drawable matching the screen's native depth, pads NPOT textures to power-of-two with edge clamping (up to R200's 2048×2048 hardware limit), batches `W3D_DrawElements` hardware draws, and presents via VRAM-to-VRAM `BltBitMapRastPort()`.
 4. **Coherent CPU Rasterizer Fallback (`src/r9200_swrast.c`):**
    - Transparently handles offscreen FBO rendering, sRGB linear/gamma conversion passes (4096-entry LUT), oversized (>2048px) textures, non-ADD blend equations, and systems without Warp3D.
+   - Integer fast path for the common case (no perspective, no depth test, no blending or egui's two blend modes, `CLAMP_TO_EDGE` textures, all colour channels written): colour and texture coordinates are stepped in 16.16 fixed point, so the G4 does no float-to-int conversion per pixel. Coverage is the same as the float path; colours can differ from it by a few steps in 255. About 5x faster on the G4: on the PowerBook5,7 at 833 MHz, `make bench` went from 2.04 s to 0.41 s for a frame of 4,000 glyphs and 60 panels at 1024x768.
+5. **Chip detection (`src/r9200_chip.c`):**
+   - Finds the ATI display chip on PCI at library init and names it in `GL_RENDERER` and `GL_VERSION`.
+
+## Radeon 9500–9800 (R300 family)
+
+AmigaOS 4.1 FE's Warp3D has hardware drivers for the R100 and the R200 family only. On an R300-family chip (Radeon 9500, 9600, 9700, 9800, the Mobility Radeon 9600/9700 in the 15" and 17" PowerBook G4) `W3D_R200.library` still reports 3D hardware, but every context fails (error -4). `mesa.library` recognises these chips, does not try Warp3D, and draws everything with the CPU rasterizer:
+
+```
+GL_RENDERER: ATI Mobility Radeon 9600/9700 (RV350/RV360 / Software)
+GL_VERSION:  OpenGL ES 3.0 Mesa 26.1.5 (Mobility Radeon 9600/9700)
+```
+
+Tested on a PowerBook5,7 (17", Mobility Radeon 9700, 1002:4E50). On a Radeon 9200 (Mac mini G4) the Warp3D path is used as before.
 
 ## Building
 
@@ -64,6 +78,7 @@ This produces:
 ### Running host unit tests (macOS / Linux)
 ```sh
 make test
+make bench    # CPU rasterizer: float path vs integer fast path, time and pixel difference
 python3 tests/ci/test_os4depot_release.py
 ```
 
@@ -76,8 +91,9 @@ Set with `SetEnv` (or in `ENVARC:`):
 | `MESA_R9200_DEBUG=1` | Print context, Warp3D, and shader classification logs to serial debug output and `T:mesa_r9200.log` |
 | `MESA_R9200_SW=1` | Force pure CPU software rendering + `WritePixelArray` presentation (bypasses Warp3D) |
 | `MESA_R9200_NO_SRGB=1` | Skip linear↔sRGB LUT conversion for extra speed (allows Warp3D direct present quad) |
+| `MESA_R9200_NO_FAST=1` | Use only the float CPU rasterizer (turns the integer fast path off, to compare) |
 
-## Installation on AmigaOS 4.1 FE (Mac mini G4)
+## Installation on AmigaOS 4.1 FE (Mac mini G4, PowerBook G4)
 
 1. Copy `Libs/mesa.library` from the release archive to `LIBS:mesa.library` (back up any existing file first).
 2. Ensure `clib4.library` (v2.5+) is installed in `LIBS:` (required by the Craft suite).

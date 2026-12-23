@@ -746,6 +746,29 @@ void r9200_fixed_init(MesaContext ctx);
 void r9200_fixed_get_mvp(MesaContext ctx, float out_mvp[16]);
 
 /* Warp3D R200 hardware backend (r9200_w3d.c) */
+/* Which Radeon is in the machine (r9200_chip.c) */
+typedef enum {
+    R9200_FAMILY_NONE = 0,   /* no ATI display chip found (or host build) */
+    R9200_FAMILY_R200,       /* W3D_R200.library: hardware path */
+    R9200_FAMILY_R300,       /* no Warp3D driver: CPU path only */
+    R9200_FAMILY_OTHER       /* ATI chip not in the table */
+} R9200ChipFamily;
+
+typedef struct R9200ChipInfo {
+    uint16_t    devid;
+    uint8_t     family;      /* R9200ChipFamily */
+    const char *name;
+    const char *codename;
+} R9200ChipInfo;
+
+extern const R9200ChipInfo *r9200_chip;
+const R9200ChipInfo *r9200_chip_lookup(uint16_t devid);
+void r9200_chip_set(uint16_t devid);
+void r9200_chip_detect(void);
+int  r9200_w3d_available(void);
+const char *r9200_renderer_string(void);
+const char *r9200_version_string(int desktop_gl);
+
 int  r9200_w3d_global_init(void);
 void r9200_w3d_global_shutdown(void);
 int  r9200_w3d_drawable_init(MesaDrawable d);
