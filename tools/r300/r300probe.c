@@ -8,6 +8,29 @@
  *   r300probe WRITETEST  submits one type-0 packet through radeoncp that
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
+ *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [ADDR]
+ *                        draws one flat-coloured quad with the 3D engine into
+ *                        the middle of a 64x64 VRAM bitmap and checks the
+ *                        pixels inside and outside it. OPEN: scissor and clip
+ *                        rectangles open to 8191; FMT565: shader output
+ *                        C_6_5_6; STATE: radeoncp alloc/set_3d_state first;
+ *                        VAPCNTL: set VAP_CNTL (10 PVS slots), GA_ENHANCE;
+ *                        CODE0: US_CODE_OFFSET.ALU_SIZE 0; LIST: triangle
+ *                        list; DIRECT: vertices by type-0 writes to
+ *                        VAP_PORT_DATA0; COL=n: colour input vector n (default 2);
+ *                        MSPOS: multisample positions at the pixel centre;
+ *                        RESET: 3D pipe reset (R5xx guide 10.4.1) first;
+ *                        PIXELS: print the quad's pixels afterwards;
+ *                        CONST: the shader outputs grey 0.5 instead of the colour;
+ *                        EDGE=n: SC_EDGERULE value;
+ *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
+ *                        bitmap to check the GPU address of VRAM.
+ *                        So far (2026-12-23) it runs without a hang but draws
+ *                        nothing in any variant.
+ *
+ * Do not read 3D registers in bulk: a read of every readable register in the
+ * R3xx guide hung the PowerBook5,7 (which one is not known).
  *   r300probe SIZETEST   the same packet after two fillers, submitted with
  *                        size 8: it runs only if submit() counts dwords
  *
@@ -18,7 +41,13 @@
  */
 #include <stdio.h>
 #include <string.h>
+#include <stdlib.h>
 #include <proto/exec.h>
+#include <proto/dos.h>
+#include <proto/graphics.h>
+#include <graphics/gfx.h>
+#include <proto/intuition.h>
+#include <intuition/screens.h>
 #include <resources/radeoncp.h>
 
 #define CP_RB_BASE      0x0700
@@ -87,6 +116,239 @@ static const char *csq_mode(unsigned m)
     }
 }
 
+
+/* ---- CLEARTEST ------------------------------------------------------------
+   Register fields from the R3xx 3D register guide; 3D_DRAW_IMMD_2 (type-3
+   opcode 0x35) from the R5xx guide, 6.2.3.5. Vertex shader bypassed
+   (VAP_CNTL_STATUS.PVS_BYPASS): positions are window pixels, colour goes
+   through the rasterizer to a one-instruction pixel shader (out = colour). */
+#define PKT3(op, n)   ((uint32)(0xC0000000u | (((n) - 1) << 16) | ((op) << 8)))
+
+static uint32 cbuf[512];
+static int cn;
+static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
+static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
+
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; };
+
+static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
+{
+    int open = o->open, fmt565 = o->fmt565, use_state = o->use_state;
+    enum { W = 64, H = 64, X0 = 16, Y0 = 16, X1 = 48, Y1 = 48 };
+    /* a friend of the Workbench screen's bitmap lands in VRAM (16-bit here) */
+    struct Screen *wb = IIntuition->LockPubScreen(NULL);
+    if (!wb) { printf("no Workbench screen\n"); return 10; }
+    uint32 depth = IGraphics->GetBitMapAttr(wb->RastPort.BitMap, BMA_DEPTH);
+    struct BitMap *bm = IGraphics->AllocBitMap(W, H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
+                                               wb->RastPort.BitMap);
+    IIntuition->UnlockPubScreen(NULL, wb);
+    if (!bm) { printf("AllocBitMap failed\n"); return 10; }
+    if (depth != 16) { printf("screen depth %lu: this test handles 16-bit only\n", (unsigned long)depth);
+                       IGraphics->FreeBitMap(bm); return 10; }
+    const uint16 marker = 0x5a5a;
+
+    APTR base = NULL; uint32 bpr = 0;
+    APTR lock = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &base, LBM_BytesPerRow, &bpr, TAG_DONE);
+    if (!lock) { printf("LockBitMap failed\n"); IGraphics->FreeBitMap(bm); return 10; }
+
+    uint8 *fb = (uint8 *)d->framebuffer;
+    uint32 off = (uint32)base - (uint32)fb;
+    uint32 gpu = (uint32)d->framebuffer_physical + off;
+    printf("bitmap %p, %lu bytes per row, aperture offset %08lx, GPU address %08lx\n",
+           base, (unsigned long)bpr, (unsigned long)off, (unsigned long)gpu);
+    if ((uint32)base < (uint32)fb || off >= 0x10000000 || (gpu & 31) || ((bpr / 2) & 1)) {
+        printf("bitmap not in VRAM, or not 32-byte aligned / even pitch: not drawing\n");
+        IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10;
+    }
+
+    volatile uint16 *px = (volatile uint16 *)base;
+    uint32 pitch = bpr / 2;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[y * pitch + x] = marker;
+
+    cn = 0;
+    if (o->addrtest) {
+        /* ZB_ZPASS_ADDR: writing a dword address makes the ZB write ZB_ZPASS_DATA
+           there. Target: row 8, x 8..9 of our bitmap, at the GPU address we
+           assume (framebuffer_physical + aperture offset). */
+        uint32 t = gpu + 8 * bpr + 16;
+        R(0x4f58, 0x12345678);               /* ZB_ZPASS_DATA */
+        R(0x4f5c, t);                        /* ZB_ZPASS_ADDR */
+        R(0x4f18, 0x3);                      /* ZB_ZCACHE_CTLSTAT: flush + free */
+        printf("ZPASS write of 12345678 to GPU address %08lx\n", (unsigned long)t);
+        res->lock(d);
+        res->submit(d, cbuf, cn);
+        if (res->flush) res->flush(d);
+        int idle = res->wait_idle(d);
+        res->unlock(d);
+        int changed = 0, fx = -1, fy = -1;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
+            if (px[y * pitch + x] != marker) { if (!changed) { fx = x; fy = y; } changed++; }
+        printf("wait_idle %d; pixels changed %d (first at %d,%d); row 8 x 8,9: %04lx %04lx\n",
+               idle, changed, fx, fy, (unsigned long)px[8 * pitch + 8], (unsigned long)px[8 * pitch + 9]);
+        IGraphics->UnlockBitMap(lock);
+        IGraphics->FreeBitMap(bm);
+        return changed ? 0 : 5;
+    }
+    R(0x4e4c, 0xa);                          /* RB3D_DSTCACHE_CTLSTAT: flush + free */
+    /* colour buffer */
+    R(0x4e28, gpu);                          /* RB3D_COLOROFFSET0 */
+    R(0x4e38, pitch | (4u << 21));           /* RB3D_COLORPITCH0: pitch, RGB565, no swap */
+    R(0x4e00, 0);                            /* RB3D_CCTL */
+    R(0x4e04, 0);                            /* RB3D_BLENDCNTL: no blending */
+    R(0x4e08, 0);                            /* RB3D_ABLENDCNTL */
+    R(0x4e0c, 0xf);                          /* RB3D_COLOR_CHANNEL_MASK: all */
+    R(0x4e18, 0);                            /* RB3D_ROPCNTL */
+    R(0x4e50, 0);                            /* RB3D_DITHER_CTL */
+    /* no Z, stencil, fog, alpha test, textures */
+    R(0x4f00, 0);                            /* ZB_CNTL */
+    R(0x4f04, 0);                            /* ZB_ZSTENCILCNTL */
+    R(0x4bc0, 0);                            /* FG_FOG_BLEND */
+    R(0x4bd4, 0);                            /* FG_ALPHA_FUNC */
+    R(0x4104, 0);                            /* TX_ENABLE */
+    /* geometry */
+    R(0x4008, 0);                            /* GB_ENABLE */
+    if (o->mspos) {
+        /* all samples at the pixel centre (6/12), bounding box distances 6;
+           the power-on value 0 puts them all on the pixel corner */
+        R(0x4010, 0x66666666);               /* GB_MSPOS0 */
+        R(0x4014, 0x06666666);               /* GB_MSPOS1 */
+        R(0x4020, 0);                        /* GB_AA_CONFIG: no antialiasing */
+    }
+    R(0x401c, 0x10);                         /* GB_SELECT: W = 1.0 */
+    R(0x4278, 0x3000a);                      /* GA_COLOR_CONTROL: gouraud rgb+a, provoking last */
+    R(0x4288, 0);                            /* GA_POLY_MODE */
+    R(0x428c, 0x5);                          /* GA_ROUND_MODE: nearest */
+    R(0x4290, 0);                            /* GA_OFFSET */
+    R(0x42b8, 0);                            /* SU_CULL_MODE: no culling */
+    /* scissor and clip: exactly the bitmap, inclusive. The SC adds an offset
+       (R5xx guide, "Alt_offset" 1440/1088 mode); on the RV350 it is 1440 for
+       both x and y (found with SC=: y 1088 cut everything, 1440 works) */
+    uint32 SCX = o->noofs ? 0 : 1440, SCY = o->noofs ? 0 : 1440;
+    uint32 r_min = SCX | (SCY << 13), r_max = (SCX + W - 1) | ((SCY + H - 1) << 13);
+    uint32 wide = 8191u | (8191u << 13);
+    int sco = open || o->scopen, clo = open || o->clipopen;
+    if (o->sc0 >= 0) { R(0x43e0, (uint32)o->sc0); R(0x43e4, (uint32)o->sc1); } else {
+    R(0x43e0, sco ? 0 : r_min);              /* SC_SCISSOR0 */
+    R(0x43e4, sco ? wide : r_max);           /* SC_SCISSOR1 */
+    }
+    R(0x43b0, clo ? 0 : r_min);              /* SC_CLIP_0_A */
+    R(0x43b4, clo ? wide : r_max);           /* SC_CLIP_0_B */
+    if (o->edge >= 0) R(0x43a8, (uint32)o->edge); /* SC_EDGERULE */
+    R(0x43d0, 0xffff);                       /* SC_CLIP_RULE */
+    R(0x43e8, 0xffffff);                     /* SC_SCREENDOOR: all samples */
+    R(0x43a4, 0);                            /* SC_HYPERZ_EN */
+    /* rasterizer: one colour, to pixel stack address 0 */
+    R(0x4300, 1u << 7);                      /* RS_COUNT: IC_COUNT 1 */
+    R(0x4304, 0);                            /* RS_INST_COUNT: 1 instruction */
+    R(0x4310, (4u << 13) | (4u << 16) | (4u << 19) | (5u << 22)); /* RS_IP_0: colour ptr 0, RGBA */
+    R(0x4330, 1u << 14);                     /* RS_INST_0: colour 0 -> address 0 */
+    /* pixel shader: rgb = c0.rgb * 1 + 0, a = c0.a * 1 + 0, to output */
+    R(0x4600, 0);                            /* US_CONFIG: level 3 only, no texture code */
+    R(0x4604, 0);                            /* US_PIXSIZE: 1 register */
+    R(0x4608, o->code0 ? 0 : 1u << 6);       /* US_CODE_OFFSET: ALU size 1 (or 0 if minus-1) */
+    R(0x461c, 1u << 22);                     /* US_CODE_ADDR_3: ALU 0, 1 instruction, RGBA out */
+    R(0x46c0, 7u << 26);                     /* US_ALU_RGB_ADDR_0: src0 = 0, omask rgb */
+    R(0x48c0, (o->konst ? 22u : 0u) | (21u << 7) | (20u << 14) | (1u << 30)); /* US_ALU_RGB_INST_0: MAD src0.rgb (or 0.5),1,0 clamp */
+    R(0x47c0, 1u << 24);                     /* US_ALU_ALPHA_ADDR_0: src0 = 0, omask a */
+    R(0x49c0, (o->konst ? 17u : 9u) | (17u << 7) | (16u << 14) | (1u << 30)); /* US_ALU_ALPHA_INST_0: MAD src0.a (or 1),1,0 */
+    /* US_OUT_FMT_0: C4_8 or C_6_5_6; the CB takes C0..C3 as B, G, R, A */
+    R(0x46a4, (fmt565 ? 10u : 0u) | (3u << 8) | (2u << 10) | (1u << 12) | (0u << 14));
+    R(0x46b4, 0);                            /* US_W_FMT */
+    /* vertex unit: bypass, embedded vertices of 8 floats (xyzw, rgba) */
+    R(0x2140, 1u << 8);                      /* VAP_CNTL_STATUS: PVS_BYPASS, no swap */
+    if (o->vapcntl) {
+        /* R5xx guide 7.4.2: PVS_NUM_SLOTS should be 10 (POR); VF_MAX_VTX_NUM 12 */
+        R(0x2080, 10u | (4u << 4) | (2u << 8) | (12u << 18)); /* VAP_CNTL */
+        R(0x4274, 0x3);                      /* GA_ENHANCE: deadlock control, fast sync */
+        R(0x2180, 0);                        /* VAP_VTX_STATE_CNTL */
+        R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG */
+    }
+    R(0x20b0, (1u << 8) | (1u << 9));        /* VAP_VTE_CNTL: no viewport, xy and z final */
+    R(0x221c, 1u << 16);                     /* VAP_CLIP_CNTL: no clipping */
+    R(0x2090, 0x3);                          /* VAP_OUT_VTX_FMT_0: position, colour 0 */
+    R(0x2094, 0);                            /* VAP_OUT_VTX_FMT_1: no texture coords */
+    R(0x20b4, 8);                            /* VAP_VTX_SIZE: 8 dwords */
+    R(0x2150, 3u | (3u << 16) | ((uint32)o->colloc << 24) | (1u << 29)); /* VAP_PROG_STREAM_CNTL_0: float4 -> 0, float4 -> colloc, last */
+    R(0x21e0, 0xf688f688);                   /* VAP_PROG_STREAM_CNTL_EXT_0: xyzw, all written */
+    R(0x21dc, 0);                            /* VAP_PSC_SGN_NORM_CNTL */
+
+    /* the quad, as a triangle fan (or a list of two triangles) */
+    const float r = 1.0f, g = 0.5f, b = 0.25f, a = 0.0f;
+    static const int fan[4] = { 0, 1, 2, 3 }, lst[6] = { 0, 1, 2, 0, 2, 3 };
+    const int *ord = o->list ? lst : fan;
+    int nv = o->list ? 6 : 4;
+    const float vx[4] = { X0, X1, X1, X0 }, vy[4] = { Y0, Y0, Y1, Y1 };
+    uint32 vf = (o->list ? 4u : 5u) | (3u << 4) | ((uint32)nv << 16); /* VAP_VF_CNTL: vertex data */
+    if (o->direct) {
+        R(0x2084, vf);                       /* VAP_VF_CNTL: trigger */
+    } else {
+        cbuf[cn++] = PKT3(0x35, 1 + nv * 8);
+        cbuf[cn++] = vf;
+    }
+    for (int k = 0; k < nv; k++) {
+        int i = ord[k];
+        uint32 v[8] = { fbits(vx[i]), fbits(vy[i]), fbits(0.0f), fbits(1.0f),
+                        fbits(r), fbits(g), fbits(b), fbits(a) };
+        for (int j = 0; j < 8; j++) {
+            if (o->direct) R(0x2000, v[j]);  /* VAP_PORT_DATA0 */
+            else cbuf[cn++] = v[j];
+        }
+    }
+    R(0x4e4c, 0xa);                          /* flush + free the colour cache */
+    printf("submitting %d dwords\n", cn);
+
+    res->lock(d);
+    if (o->reset) {
+        /* R5xx guide 10.4.1, resetting the 3D pipe, by PIO: idle, GB_TILE_CONFIG
+           (tiling on, PIPE_COUNT 0 = RV350, 16-pixel tiles), idle,
+           GA_SOFT_RESET 0x200, wait > 1 ms, idle */
+        int i0 = res->wait_idle(d);
+        RADEON_DEV_WRITE(d, 0x4018, 0x11);   /* GB_TILE_CONFIG */
+        int i1 = res->wait_idle(d);
+        RADEON_DEV_WRITE(d, 0x429c, 0x200);  /* GA_SOFT_RESET */
+        IDOS->Delay(2);
+        int i2 = res->wait_idle(d);
+        printf("pipe reset: wait_idle %d %d %d\n", i0, i1, i2);
+    }
+    void *st = NULL;
+    if (use_state && res->alloc_3d_state) {
+        st = res->alloc_3d_state(d);
+        printf("alloc_3d_state -> %p\n", st);
+        if (st) res->set_3d_state(d, st);
+    }
+    res->submit(d, cbuf, cn);
+    if (res->flush) res->flush(d);
+    int idle = res->wait_idle(d);
+    res->unlock(d);
+    if (st) res->free_3d_state(d, st);
+    printf("wait_idle %d; RB3D_COLOROFFSET0 %08lx, RB3D_COLORPITCH0 %08lx\n", idle,
+           (unsigned long)RADEON_DEV_READ(d, 0x4e28), (unsigned long)RADEON_DEV_READ(d, 0x4e38));
+
+    int inside = 0, outside_changed = 0;
+    uint32 first = px[((Y0 + Y1) / 2) * pitch + (X0 + X1) / 2];
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        uint16 v = px[y * pitch + x];
+        int in = x >= X0 && x < X1 && y >= Y0 && y < Y1;
+        if (in && v != marker) inside++;
+        if (!in && v != marker) outside_changed++;
+    }
+    printf("centre pixel %04lx; inside changed %d of %d; outside changed %d\n",
+           (unsigned long)first, inside, (X1 - X0) * (Y1 - Y0), outside_changed);
+    for (int y = Y0 - 1; y <= Y0 + 1; y++)
+        printf("  row %d: %04lx %04lx %04lx\n", y, (unsigned long)px[y * pitch + X0 - 1],
+               (unsigned long)px[y * pitch + X0], (unsigned long)px[y * pitch + X0 + 1]);
+
+    if (o->dump)
+        for (int y = Y0 - 2; y < Y1 + 2; y++) {
+            printf("%2d:", y);
+            for (int x = X0 - 2; x < X1 + 2; x++) printf(" %04x", (unsigned)px[y * pitch + x]);
+            printf("\n");
+        }
+    IGraphics->UnlockBitMap(lock);
+    IGraphics->FreeBitMap(bm);
+    return inside ? 0 : 5;
+}
+
 int main(int argc, char **argv)
 {
     struct RadeonCPRes *res = (struct RadeonCPRes *)IExec->OpenResource(RADEONCPRESNAME);
@@ -104,6 +366,39 @@ int main(int argc, char **argv)
     printf("registers %p, framebuffer %p (physical %p)\n",
            d->registers, d->framebuffer, d->framebuffer_physical);
 
+    if (argc > 1 && strcasecmp(argv[1], "CLEARTEST") == 0) {
+        struct copts o = { 0 };
+        o.edge = -1; o.sc0 = -1;
+        o.colloc = 2;                        /* bypass: position 0, colour 0 = vector 2 */
+        for (int i = 2; i < argc; i++) {
+            if (!strcasecmp(argv[i], "OPEN")) o.open = 1;
+            if (!strcasecmp(argv[i], "FMT565")) o.fmt565 = 1;
+            if (!strcasecmp(argv[i], "STATE")) o.use_state = 1;
+            if (!strcasecmp(argv[i], "VAPCNTL")) o.vapcntl = 1;
+            if (!strcasecmp(argv[i], "CODE0")) o.code0 = 1;
+            if (!strcasecmp(argv[i], "LIST")) o.list = 1;
+            if (!strcasecmp(argv[i], "DIRECT")) o.direct = 1;
+            if (!strcasecmp(argv[i], "ADDR")) o.addrtest = 1;
+            if (!strcasecmp(argv[i], "MSPOS")) o.mspos = 1;
+            if (!strcasecmp(argv[i], "RESET")) o.reset = 1;
+            if (!strcasecmp(argv[i], "PIXELS")) o.dump = 1;
+            if (!strcasecmp(argv[i], "CONST")) o.konst = 1;
+            if (!strcasecmp(argv[i], "SCOPEN")) o.scopen = 1;
+            if (!strcasecmp(argv[i], "CLIPOPEN")) o.clipopen = 1;
+            if (!strcasecmp(argv[i], "NOOFS")) o.noofs = 1;
+            if (!strncasecmp(argv[i], "SC=", 3)) {   /* SC=x0,y0,x1,y1 */
+                unsigned a, b, c, e;
+                if (sscanf(argv[i] + 3, "%u,%u,%u,%u", &a, &b, &c, &e) == 4) {
+                    o.sc0 = a | (b << 13); o.sc1 = c | (e << 13);
+                }
+            }
+            if (!strncasecmp(argv[i], "EDGE=", 5)) o.edge = (int)strtoul(argv[i] + 5, NULL, 0);
+            if (!strncasecmp(argv[i], "COL=", 4)) o.colloc = atoi(argv[i] + 4) & 31;
+        }
+        int rc = clear_test(res, d, &o);
+        res->close(d);
+        return rc;
+    }
     if (argc > 1 && (strcasecmp(argv[1], "WRITETEST") == 0 || strcasecmp(argv[1], "SIZETEST") == 0)) {
         int rc = write_test(res, d, strcasecmp(argv[1], "SIZETEST") == 0 ? 2 : 0);
         res->close(d);
