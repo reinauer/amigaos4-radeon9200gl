@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [B32] [CSWAP=n] [BILINEAR] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [B32] [CSWAP=n] [BILINEAR] [MATRIX=n] [NOPERSP] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -44,6 +44,11 @@
  *                        wide); CSWAP=n: RB3D_COLORPITCH0 endian swap (no
  *                        effect seen);
  *                        BILINEAR: texture with bilinear filtering;
+ *                        MATRIX=n: object-space quad transformed by a 4x4
+ *                        matrix in PVS constants (implies VS, VIEWPORT): 1
+ *                        scale, 2 rotate 90, 3 tilted perspective;
+ *                        NOPERSP: GB_SELECT.W_SELECT = 1.0 (no perspective
+ *                        correction) even with VIEWPORT / MATRIX;
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -62,6 +67,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <math.h>
 #include <proto/exec.h>
 #include <proto/dos.h>
 #include <proto/graphics.h>
@@ -149,7 +155,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp, b32, cswap, bilinear; float wscale; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp, b32, cswap, bilinear, matrix, nopersp; float wscale; };
 
 /* the TEX texture: 8x8 RGB565 in spare rows (TROW..) of the target bitmap.
    (A second bitmap, allocated and locked while the first was locked, was in
@@ -202,6 +208,29 @@ static void decode_px(uint32 v, int b32, int got[3])
 {
     if (b32) { v = halfswap(v); got[0] = (v >> 16) & 255; got[1] = (v >> 8) & 255; got[2] = v & 255; }
     else     { got[0] = (v >> 11) & 31;  got[1] = (v >> 5) & 63;  got[2] = v & 31; }
+}
+
+/* MATRIX=n: the object-space quad (+-1, +-1, 0) to GL clip coordinates.
+   1: scale 0.5 (the usual 32x32 square); 2: rotated 90 degrees about z, then
+   scaled; 3: tilted 60 degrees back about x, moved to z = -3 and projected
+   with a GL perspective matrix (cot(fov/2) = 2, near 1, far 10). */
+static void build_matrix(int m, float M[4][4])
+{
+    for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) M[r][c] = r == c ? 1.0f : 0.0f;
+    if (m == 1) { M[0][0] = M[1][1] = 0.5f; }
+    else if (m == 2) { M[0][0] = 0; M[0][1] = -0.5f; M[1][0] = 0.5f; M[1][1] = 0; }
+    else if (m == 3) {
+        const float f = 2.0f, n = 1.0f, fr = 10.0f, c = 0.5f, sn = 0.8660254f;  /* cos, sin 60 */
+        /* view = T(0,0,-3) * Rx(-60): y' = c*y + sn*z, z' = -sn*y + c*z - 3 */
+        float V[4][4] = { { 1, 0, 0, 0 }, { 0, c, sn, 0 }, { 0, -sn, c, -3 }, { 0, 0, 0, 1 } };
+        float P[4][4] = { { f, 0, 0, 0 }, { 0, f, 0, 0 },
+                          { 0, 0, (fr + n) / (n - fr), 2 * fr * n / (n - fr) }, { 0, 0, -1, 0 } };
+        for (int r = 0; r < 4; r++) for (int k = 0; k < 4; k++) {
+            float a = 0;
+            for (int j = 0; j < 4; j++) a += P[r][j] * V[j][k];
+            M[r][k] = a;
+        }
+    }
 }
 
 static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
@@ -312,7 +341,10 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         R(0x4014, 0x06666666);               /* GB_MSPOS1 */
         R(0x4020, 0);                        /* GB_AA_CONFIG: no antialiasing */
     }
-    R(0x401c, 0x10);                         /* GB_SELECT: W = 1.0 */
+    /* GB_SELECT: W_SELECT (bit 4) picks 1/W or 1.0 for the rasterizer's
+       perspective correction. 1.0 (0x10, linear in screen space) unless the
+       vertices carry a real W (VIEWPORT, MATRIX) and NOPERSP is not given. */
+    R(0x401c, o->vp && !o->nopersp ? 0u : 0x10u);
     R(0x4278, 0x3000a);                      /* GA_COLOR_CONTROL: gouraud rgb+a, provoking last */
     R(0x4288, 0);                            /* GA_POLY_MODE */
     R(0x428c, 0x5);                          /* GA_ROUND_MODE: nearest */
@@ -423,7 +455,26 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             PVS_DST(VE_ADD, DST_OUT, 2), PVS_SRC(SRC_IN, o->texloc, 0, 1, 2, 3), PVS_ZERO(o->texloc), PVS_ZERO(o->texloc),
         };
         int ninst = o->tex ? 3 : 2;
-        uint32 c2[12]; for (int i = 0; i < 12; i++) c2[i] = code[i];
+        uint32 c2[24]; for (int i = 0; i < 12; i++) c2[i] = code[i];
+        int posinst = 0;                     /* last instruction writing the position */
+        if (o->matrix) {
+            /* out[0].x..w = dot(in[0], c0..c3): VE_DOT_PRODUCT with one write
+               enable each; src2 unused (forced 0, same input vector) */
+            enum { VE_DP = 1, SRC_CONST = 2 };
+            #define PVS_DSTM(op, type, off, we) ((uint32)(op) | ((uint32)(type) << 8) | ((uint32)(off) << 13) | ((uint32)(we) << 20))
+            uint32 mc[24];
+            int k = 0;
+            for (int r = 0; r < 4; r++) {
+                mc[k++] = PVS_DSTM(VE_DP, DST_OUT, 0, 1u << r);
+                mc[k++] = PVS_SRC(SRC_IN, 0, 0, 1, 2, 3);
+                mc[k++] = PVS_SRC(SRC_CONST, r, 0, 1, 2, 3);
+                mc[k++] = PVS_ZERO(0);
+            }
+            for (int i = 4; i < (o->tex ? 12 : 8); i++) mc[k++] = code[i];   /* colour (, texture) */
+            for (int i = 0; i < k; i++) c2[i] = mc[i];
+            ninst = k / 4;
+            posinst = 3;
+        }
         /* VSDBG=1: colour = constant (1,0,1,1); 2: colour written to out[2] as well */
         if (o->vsdbg == 1) c2[5] = PVS_SRC(SRC_IN, o->colloc, 5, 4, 5, 5);
         if (o->vsdbg == 2) c2[4] = PVS_DST(VE_ADD, DST_OUT, 2);
@@ -435,8 +486,17 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG: before new code */
         R(0x2200, 0);                        /* VAP_PVS_VECTOR_INDX_REG: code at 0 */
         for (int i = 0; i < 4 * ninst; i++) R(0x2204, c2[i]); /* VAP_PVS_VECTOR_DATA_REG */
-        R(0x22d0, 0u | (0u << 10) | ((uint32)(ninst - 1) << 20)); /* VAP_PVS_CODE_CNTL_0: first 0, xyzw valid 0, last */
+        R(0x22d0, 0u | ((uint32)posinst << 10) | ((uint32)(ninst - 1) << 20)); /* VAP_PVS_CODE_CNTL_0: first 0, xyzw valid, last */
         R(0x22d8, (uint32)(ninst - 1));      /* VAP_PVS_CODE_CNTL_1: last input use */
+        if (o->matrix) {
+            /* the matrix rows as constants 0-3; R300 constant memory starts at
+               vector 512 (R5xx guide 7.4.10: PVS_CONST_START "R300 512") */
+            float M[4][4];
+            build_matrix(o->matrix, M);
+            R(0x2200, 512);                  /* VAP_PVS_VECTOR_INDX_REG */
+            for (int r = 0; r < 4; r++) for (int c = 0; c < 4; c++) R(0x2204, fbits(M[r][c]));
+            R(0x22d4, 0u | (3u << 16));      /* VAP_PVS_CONST_CNTL: base 0, max address 3 */
+        } else
         R(0x22d4, 0);                        /* VAP_PVS_CONST_CNTL: no constants */
     }
     if (o->vapcntl && !o->vs) {
@@ -509,11 +569,29 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         cbuf[cn++] = PKT3(0x35, 1 + nv * nf);
         cbuf[cn++] = vf;
     }
+    static const float ts[4] = { 0, 1, 1, 0 }, tt[4] = { 0, 0, 1, 1 };
+    /* MATRIX: object-space corners, and where the model expects them on the
+       bitmap (window x, y and 1/w for perspective-correct interpolation) */
+    static const float ox[4] = { -1, 1, 1, -1 }, oy[4] = { 1, 1, -1, -1 };
+    float mwx[4], mwy[4], miw[4];
+    if (o->matrix) {
+        float M[4][4];
+        build_matrix(o->matrix, M);
+        for (int i = 0; i < 4; i++) {
+            float c[4];
+            for (int r = 0; r < 4; r++) c[r] = M[r][0] * ox[i] + M[r][1] * oy[i] + M[r][3];
+            mwx[i] = c[0] / c[3] * (W / 2.0f) + W / 2.0f;
+            mwy[i] = -c[1] / c[3] * (H / 2.0f) + H / 2.0f;
+            miw[i] = 1.0f / c[3];
+            printf("vertex %d: window %.2f, %.2f, w %.3f\n", i, mwx[i], mwy[i], c[3]);
+        }
+    }
     for (int k = 0; k < nv; k++) {
         int i = ord[k];
-        static const float ts[4] = { 0, 1, 1, 0 }, tt[4] = { 0, 0, 1, 1 };
         float pos[4] = { vx[i], vy[i], 0.0f, 1.0f };
-        if (o->vp) {
+        if (o->matrix) {
+            pos[0] = ox[i]; pos[1] = oy[i]; pos[2] = 0.0f; pos[3] = 1.0f;
+        } else if (o->vp) {
             /* window -> GL clip coordinates; CLIPZ: z from -0.5 (left) to 3 (right) */
             float w = o->wscale > 0 ? o->wscale : 1.0f;
             float nz = o->zramp ? (vx[i] == X0 ? -0.5f : 3.0f) : 0.0f;
@@ -583,6 +661,83 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     /* expected colour of each pixel: interpolate at the pixel centre within
        its triangle of the fan (0,1,2 above the diagonal, 0,2,3 below), blend,
        compare channel by channel in RGB565 units */
+    if (o->matrix) {
+        /* general model: coverage of the projected quad with a 0.6 pixel
+           margin along its edges; inside, the fan triangle (0,1,2) or (0,2,3)
+           by the side of the 0-2 diagonal; attributes interpolated
+           perspective-correctly (mode 0) or linearly in screen space (1) */
+        const int mx[3] = { b32 ? 255 : 31, b32 ? 255 : 63, b32 ? 255 : 31 };
+        const int t8 = o->bilinear ? 5 : 2;
+        const int tol[3] = { b32 ? t8 : 1, b32 ? t8 : 2, b32 ? t8 : 1 };
+        int dg[3]; decode_px(marker, b32, dg);
+        float dst[3] = { (float)dg[0] / mx[0], (float)dg[1] / mx[1], (float)dg[2] / mx[2] };
+        float area = 0;
+        for (int i = 0; i < 4; i++) area += mwx[i] * mwy[(i + 1) & 3] - mwx[(i + 1) & 3] * mwy[i];
+        float orient = area > 0 ? 1.0f : -1.0f;
+        int pass0 = 0;
+        for (int mode = 0; mode < 2; mode++) {
+            int me[3] = { 0, 0, 0 }, nbad = 0, leak = 0, drawn = 0, checked = 0, fx = -1, fy = -1;
+            for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+                float cx = x + 0.5f, cy = y + 0.5f, dmin = 1e9f;
+                for (int i = 0; i < 4; i++) {
+                    int j = (i + 1) & 3;
+                    float ex = mwx[j] - mwx[i], ey = mwy[j] - mwy[i];
+                    float dd = orient * (ex * (cy - mwy[i]) - ey * (cx - mwx[i])) / sqrtf(ex * ex + ey * ey);
+                    if (dd < dmin) dmin = dd;
+                }
+                uint32 v = PX(x, y);
+                if (v != marker) drawn++;
+                if (dmin < -0.6f) { if (v != marker) { if (!leak++ && !nbad) { fx = x; fy = y; } } continue; }
+                if (dmin < 0.6f) continue;
+                checked++;
+                float sd = (mwx[2] - mwx[0]) * (cy - mwy[0]) - (mwy[2] - mwy[0]) * (cx - mwx[0]);
+                float s1 = (mwx[2] - mwx[0]) * (mwy[1] - mwy[0]) - (mwy[2] - mwy[0]) * (mwx[1] - mwx[0]);
+                int i0 = 0, i1 = (sd > 0) == (s1 > 0) ? 1 : 3, i2 = 2;
+                float x0 = mwx[i0], y0 = mwy[i0], x1 = mwx[i1], y1 = mwy[i1], x2 = mwx[i2], y2 = mwy[i2];
+                float den = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2);
+                float l[3];
+                l[0] = ((y1 - y2) * (cx - x2) + (x2 - x1) * (cy - y2)) / den;
+                l[1] = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) / den;
+                l[2] = 1.0f - l[0] - l[1];
+                int iv[3] = { i0, i1, i2 };
+                if (mode == 0) {
+                    float sum = 0;
+                    for (int k = 0; k < 3; k++) { l[k] *= miw[iv[k]]; sum += l[k]; }
+                    for (int k = 0; k < 3; k++) l[k] /= sum;
+                }
+                float col[4] = { 0, 0, 0, 0 }, ss = 0, tq = 0;
+                for (int k = 0; k < 3; k++) {
+                    for (int c = 0; c < 4; c++) col[c] += l[k] * vc[iv[k]][c];
+                    ss += l[k] * ts[iv[k]]; tq += l[k] * tt[iv[k]];
+                }
+                float tc[3] = { 1, 1, 1 };
+                if (o->tex && o->texdbg == 1) { col[0] = ss; col[1] = tq; col[2] = 0; }
+                else if (o->tex) sample_tex(ss, tq, o->bilinear, tc);
+                int got[3], badpx = 0;
+                decode_px(v, b32, got);
+                for (int c = 0; c < 3; c++) {
+                    float e = col[c] * tc[c];
+                    if (o->blend) e = e * col[3] + dst[c] * (1.0f - col[3]);
+                    if (e < 0) e = 0;
+                    if (e > 1) e = 1;
+                    int want = (int)(e * mx[c] + 0.5f);
+                    int dd = got[c] > want ? got[c] - want : want - got[c];
+                    if (dd > me[c]) me[c] = dd;
+                    if (dd > tol[c]) badpx = 1;
+                }
+                if (badpx && !nbad++ && !leak) { fx = x; fy = y; }
+            }
+            printf("%s model: %d pixels drawn, %d checked inside; max error r %d g %d b %d; "
+                   "%d off; %d drawn outside", mode ? "linear" : "perspective", drawn, checked,
+                   me[0], me[1], me[2], nbad, leak);
+            if (nbad || leak) printf(" (first at %d,%d)", fx, fy);
+            printf("\n");
+            if (mode == 0) pass0 = !nbad && !leak && checked;
+        }
+        IGraphics->UnlockBitMap(lock);
+        IGraphics->FreeBitMap(bm);
+        return pass0 ? 0 : 5;
+    }
     int maxerr[3] = { 0, 0, 0 }, bad = 0, wx = -1, wy = -1, leaked = 0;
     /* CLIPZ: z = -0.5 + 3.5 s crosses the far plane (1) at s = 1.5 / 3.5 */
     float xclip = X0 + (X1 - X0) * (1.5f / 3.5f);
@@ -695,6 +850,8 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
             if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
             if (!strcasecmp(argv[i], "TEX")) o.tex = 1;
+            if (!strcasecmp(argv[i], "NOPERSP")) o.nopersp = 1;
+            if (!strncasecmp(argv[i], "MATRIX=", 7)) { o.matrix = atoi(argv[i] + 7); o.vs = 1; o.colloc = 1; o.vp = 1; }
             if (!strcasecmp(argv[i], "B32")) o.b32 = 1;
             if (!strcasecmp(argv[i], "BILINEAR")) o.bilinear = 1;
             if (!strncasecmp(argv[i], "CSWAP=", 6)) o.cswap = atoi(argv[i] + 6) & 3;
