@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -28,6 +28,9 @@
  *                        BLEND: alpha 0.5 over a dark grey background
  *                        (GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA). Every
  *                        pixel is checked against the expected colour;
+ *                        VS: a pass-through vertex shader instead of the
+ *                        bypass (colour to input vector 1); VSDBG=n: shader
+ *                        experiments, see the code;
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -133,7 +136,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg; };
 
 static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
 {
@@ -262,8 +265,42 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x46a4, (fmt565 ? 10u : 0u) | (3u << 8) | (2u << 10) | (1u << 12) | (0u << 14));
     R(0x46b4, 0);                            /* US_W_FMT */
     /* vertex unit: bypass, embedded vertices of 8 floats (xyzw, rgba) */
-    R(0x2140, 1u << 8);                      /* VAP_CNTL_STATUS: PVS_BYPASS, no swap */
-    if (o->vapcntl) {
+    R(0x2140, o->vs ? 0 : 1u << 8);          /* VAP_CNTL_STATUS: PVS_BYPASS (unless VS), no swap */
+    if (o->vs) {
+        /* a pass-through vertex shader (R5xx guide 7.5.9): two instructions,
+           out[0] = in[0] + 0 (position), out[1] = in[1] + 0 (colour 0; the
+           output memory is packed: position, then colours). Loaded into PVS
+           code memory at 0 through VAP_PVS_VECTOR_INDX_REG / DATA_REG. */
+        enum { VE_ADD = 3, DST_OUT = 2, SRC_IN = 1 };
+        #define PVS_DST(op, type, off)  ((uint32)(op) | ((uint32)(type) << 8) | ((uint32)(off) << 13) | (0xfu << 20))
+        #define PVS_SRC(type, off, sx, sy, sz, sw) ((uint32)(type) | ((uint32)(off) << 5) | \
+                ((uint32)(sx) << 13) | ((uint32)(sy) << 16) | ((uint32)(sz) << 19) | ((uint32)(sw) << 22))
+        /* (0,0,0,0) operands: all components forced to 0, but naming the same
+           input vector as src0 (an instruction reading two different input
+           vectors got in[0] for both: one input address per instruction?) */
+        #define PVS_ZERO(off) PVS_SRC(SRC_IN, (off), 4, 4, 4, 4)
+        int zoff = o->vsdbg == 4 ? 0 : o->colloc;
+        const uint32 code[8] = {
+            PVS_DST(VE_ADD, DST_OUT, 0), PVS_SRC(SRC_IN, 0, 0, 1, 2, 3), PVS_ZERO(0), PVS_ZERO(0),
+            PVS_DST(VE_ADD, DST_OUT, 1), PVS_SRC(SRC_IN, o->colloc, 0, 1, 2, 3), PVS_ZERO(zoff), PVS_ZERO(zoff),
+        };
+        uint32 c2[8]; for (int i = 0; i < 8; i++) c2[i] = code[i];
+        /* VSDBG=1: colour = constant (1,0,1,1); 2: colour written to out[2] as well */
+        if (o->vsdbg == 1) c2[5] = PVS_SRC(SRC_IN, o->colloc, 5, 4, 5, 5);
+        if (o->vsdbg == 2) c2[4] = PVS_DST(VE_ADD, DST_OUT, 2);
+        /* 4: zero operands of the colour instruction name in[0] (the old way) */
+        /* 3: the stream puts position in vector 1 and colour in vector 0 */
+        if (o->vsdbg == 3) { c2[1] = PVS_SRC(SRC_IN, 1, 0, 1, 2, 3); c2[2] = c2[3] = PVS_ZERO(1);
+                             c2[5] = PVS_SRC(SRC_IN, 0, 0, 1, 2, 3); c2[6] = c2[7] = PVS_ZERO(0); }
+        R(0x2080, 10u | (5u << 4) | (2u << 8) | (12u << 18)); /* VAP_CNTL: 10 slots, 5 controllers, 2 FPUs */
+        R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG: before new code */
+        R(0x2200, 0);                        /* VAP_PVS_VECTOR_INDX_REG: code at 0 */
+        for (int i = 0; i < 8; i++) R(0x2204, c2[i]); /* VAP_PVS_VECTOR_DATA_REG */
+        R(0x22d0, 0u | (0u << 10) | (1u << 20)); /* VAP_PVS_CODE_CNTL_0: first 0, xyzw valid 0, last 1 */
+        R(0x22d8, 1);                        /* VAP_PVS_CODE_CNTL_1: last input use: 1 */
+        R(0x22d4, 0);                        /* VAP_PVS_CONST_CNTL: no constants */
+    }
+    if (o->vapcntl && !o->vs) {
         /* R5xx guide 7.4.2: PVS_NUM_SLOTS should be 10 (POR); VF_MAX_VTX_NUM 12 */
         R(0x2080, 10u | (4u << 4) | (2u << 8) | (12u << 18)); /* VAP_CNTL */
         R(0x4274, 0x3);                      /* GA_ENHANCE: deadlock control, fast sync */
@@ -275,6 +312,9 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x2090, 0x3);                          /* VAP_OUT_VTX_FMT_0: position, colour 0 */
     R(0x2094, 0);                            /* VAP_OUT_VTX_FMT_1: no texture coords */
     R(0x20b4, 8);                            /* VAP_VTX_SIZE: 8 dwords */
+    if (o->vs && o->vsdbg == 3)
+        R(0x2150, 3u | (1u << 8) | (3u << 16) | (0u << 24) | (1u << 29)); /* position -> 1, colour -> 0 */
+    else
     R(0x2150, 3u | (3u << 16) | ((uint32)o->colloc << 24) | (1u << 29)); /* VAP_PROG_STREAM_CNTL_0: float4 -> 0, float4 -> colloc, last */
     R(0x21e0, 0xf688f688);                   /* VAP_PROG_STREAM_CNTL_EXT_0: xyzw, all written */
     R(0x21dc, 0);                            /* VAP_PSC_SGN_NORM_CNTL */
@@ -444,6 +484,8 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "NOOFS")) o.noofs = 1;
             if (!strcasecmp(argv[i], "GOURAUD")) o.gouraud = 1;
             if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
+            if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
+            if (!strncasecmp(argv[i], "VSDBG=", 6)) o.vsdbg = atoi(argv[i] + 6);
             if (!strncasecmp(argv[i], "SC=", 3)) {   /* SC=x0,y0,x1,y1 */
                 unsigned a, b, c, e;
                 if (sscanf(argv[i] + 3, "%u,%u,%u,%u", &a, &b, &c, &e) == 4) {
