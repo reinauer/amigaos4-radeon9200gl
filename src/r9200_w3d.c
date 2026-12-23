@@ -161,6 +161,11 @@ int r9200_w3d_drawable_init(MesaDrawable d)
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_GOURAUD, W3D_ENABLE);
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_DITHERING, W3D_DISABLE);
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_AUTOTEXMANAGEMENT, W3D_ENABLE);
+    /* a Z buffer for the depth test: W3D_ZBUFFER does nothing without one */
+    uint32 zerr = IWarp3D->W3D_AllocZBuffer(d->w3d_ctx);
+    d->w3d_has_z = (zerr == W3D_SUCCESS);
+    if (!d->w3d_has_z)
+        R9200_LOG(1, "W3D_AllocZBuffer failed (err=%ld); depth-tested draws go to the CPU", (long)zerr);
     d->w3d_active = 1;
     d->hw_dirty   = 0;
     R9200_LOG(1, "Warp3D R200 context active for drawable %ldx%ld",
@@ -173,9 +178,10 @@ void r9200_w3d_drawable_destroy(MesaDrawable d)
     if (!d) return;
     if (d->w3d_ctx && IWarp3D) {
         IWarp3D->W3D_FreeAllTexObj(d->w3d_ctx);
-        IWarp3D->W3D_FreeZBuffer(d->w3d_ctx);
+        if (d->w3d_has_z) IWarp3D->W3D_FreeZBuffer(d->w3d_ctx);
         IWarp3D->W3D_DestroyContext(d->w3d_ctx);
         d->w3d_ctx = NULL;
+        d->w3d_has_z = 0;
     }
     if (d->hw_bitmap && IGraphics) {
         IGraphics->FreeBitMap(d->hw_bitmap);
@@ -289,6 +295,20 @@ static W3D_Texture *w3d_prepare_tex(MesaDrawable d, R9200Texture *tex,
     return (W3D_Texture *)tex->w3d_tex;
 }
 
+static uint32 gl_zfunc_to_w3d(GLenum f)
+{
+    switch (f) {
+        case GL_NEVER:    return W3D_Z_NEVER;
+        case GL_LESS:     return W3D_Z_LESS;
+        case GL_LEQUAL:   return W3D_Z_LEQUAL;
+        case GL_EQUAL:    return W3D_Z_EQUAL;
+        case GL_GEQUAL:   return W3D_Z_GEQUAL;
+        case GL_GREATER:  return W3D_Z_GREATER;
+        case GL_NOTEQUAL: return W3D_Z_NOTEQUAL;
+        default:          return W3D_Z_ALWAYS;
+    }
+}
+
 static uint32 gl_blend_to_w3d(GLenum f)
 {
     switch (f) {
@@ -343,6 +363,8 @@ int r9200_w3d_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask)
     W3D_Scissor sc;
     uint32 argb;
     if (!ctx || !d || !d->w3d_active || !d->w3d_ctx || !IWarp3D) return 0;
+    /* no Z buffer: depth is on the CPU, so the whole clear is */
+    if ((mask & GL_DEPTH_BUFFER_BIT) && ctx->depth_mask && !d->w3d_has_z) return 0;
 
     if (d->cpu_dirty && ctx->scissor_enabled)
         r9200_w3d_sync_from_cpu(d);
@@ -376,7 +398,7 @@ int r9200_w3d_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask)
         argb = ((uint32)a << 24) | ((uint32)r << 16) | ((uint32)g << 8) | (uint32)b;
         IWarp3D->W3D_ClearDrawRegion(d->w3d_ctx, argb);
     }
-    if (mask & GL_DEPTH_BUFFER_BIT) {
+    if ((mask & GL_DEPTH_BUFFER_BIT) && ctx->depth_mask && d->w3d_has_z) {
         W3D_Double zd = (W3D_Double)ctx->clear_depth;
         IWarp3D->W3D_ClearZBuffer(d->w3d_ctx, &zd);
     }
@@ -402,6 +424,9 @@ int r9200_w3d_draw_tris(MesaContext ctx, MesaDrawable d,
 
     /* Only GL_FUNC_ADD is supported natively by Warp3D R200 */
     if (ctx->blend_enabled && ctx->blend_eq_rgb != GL_FUNC_ADD)
+        return 0;
+    /* no Z buffer: the depth test on the CPU */
+    if (ctx->depth_test && !d->w3d_has_z)
         return 0;
 
     if (use_tex && tex) {
@@ -472,7 +497,11 @@ int r9200_w3d_draw_tris(MesaContext ctx, MesaDrawable d,
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_SCISSOR, ctx->scissor_enabled ? W3D_ENABLE : W3D_DISABLE);
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_GOURAUD, W3D_ENABLE);
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_ZBUFFER, ctx->depth_test ? W3D_ENABLE : W3D_DISABLE);
-    IWarp3D->W3D_SetState(d->w3d_ctx, W3D_ZBUFFERUPDATE, ctx->depth_mask ? W3D_ENABLE : W3D_DISABLE);
+    /* GL writes depth only while the test is on */
+    IWarp3D->W3D_SetState(d->w3d_ctx, W3D_ZBUFFERUPDATE,
+                          (ctx->depth_test && ctx->depth_mask) ? W3D_ENABLE : W3D_DISABLE);
+    if (ctx->depth_test)
+        IWarp3D->W3D_SetZCompareMode(d->w3d_ctx, gl_zfunc_to_w3d(ctx->depth_func));
     IWarp3D->W3D_SetState(d->w3d_ctx, W3D_CULLFACE, ctx->cull_face ? W3D_ENABLE : W3D_DISABLE);
     IWarp3D->W3D_SetFrontFace(d->w3d_ctx, (ctx->front_face == GL_CW) ? W3D_CW : W3D_CCW);
     IWarp3D->W3D_SetColorMask(d->w3d_ctx,

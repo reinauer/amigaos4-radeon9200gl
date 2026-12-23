@@ -530,6 +530,7 @@ struct MesaDrawableImpl {
     W3D_Context   *w3d_ctx;
     int            w3d_active;
     int            w3d_locked;
+    int            w3d_has_z;   /* W3D_AllocZBuffer succeeded */
 #endif
     /* R300 backend (r9200_r300.c): hw_bitmap holds the colour buffer and,
        below it, a texture heap */
