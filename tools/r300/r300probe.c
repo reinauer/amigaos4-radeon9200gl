@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -30,7 +30,11 @@
  *                        pixel is checked against the expected colour;
  *                        VS: a pass-through vertex shader instead of the
  *                        bypass (colour to input vector 1); VSDBG=n: shader
- *                        experiments, see the code;
+ *                        experiments, see the code; TEX: modulate by an
+ *                        8x8 RGB565 texture (point sampled), vertex colour
+ *                        white unless GOURAUD; TEXLOC=n: its input vector
+ *                        (default 2 with VS, 6 in the bypass); TEXDBG=1: no
+ *                        texture lookup, the coordinate is output as colour;
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -136,7 +140,16 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg; };
+
+/* the TEX texture: 8x8 RGB565 in spare rows (TROW..) of the target bitmap.
+   (A second bitmap, allocated and locked while the first was locked, was in
+   both runs that froze the 5,7; one bitmap and one lock avoid the question.) */
+enum { TW = 8, TH = 8, TROW = 72 };
+static uint16 texel(int tx, int ty)
+{
+    return (uint16)(((tx * 4 + 3) << 11) | ((ty * 8 + 7) << 5) | (((tx + ty) & 1) ? 31 : 0));
+}
 
 static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
 {
@@ -146,7 +159,7 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     struct Screen *wb = IIntuition->LockPubScreen(NULL);
     if (!wb) { printf("no Workbench screen\n"); return 10; }
     uint32 depth = IGraphics->GetBitMapAttr(wb->RastPort.BitMap, BMA_DEPTH);
-    struct BitMap *bm = IGraphics->AllocBitMap(W, H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
+    struct BitMap *bm = IGraphics->AllocBitMap(W, o->tex ? TROW + TH : H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
                                                wb->RastPort.BitMap);
     IIntuition->UnlockPubScreen(NULL, wb);
     if (!bm) { printf("AllocBitMap failed\n"); return 10; }
@@ -167,6 +180,17 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     if ((uint32)base < (uint32)fb || off >= 0x10000000 || (gpu & 31) || ((bpr / 2) & 1)) {
         printf("bitmap not in VRAM, or not 32-byte aligned / even pitch: not drawing\n");
         IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10;
+    }
+
+    uint32 texgpu = 0, texpitch = 0;
+    if (o->tex) {
+        texgpu = gpu + TROW * bpr;           /* 32-byte aligned: bpr is */
+        texpitch = bpr / 2;
+        volatile uint16 *tp = (volatile uint16 *)((uint8 *)base + TROW * bpr);
+        for (int y = 0; y < TH; y++) for (int x = 0; x < TW; x++) tp[y * texpitch + x] = texel(x, y);
+        printf("texture at row %d, GPU address %08lx, pitch %lu texels\n", TROW,
+               (unsigned long)texgpu, (unsigned long)texpitch);
+        if (texgpu & 31) { printf("texture not 32-byte aligned\n"); IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10; }
     }
 
     volatile uint16 *px = (volatile uint16 *)base;
@@ -217,9 +241,10 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x4104, 0);                            /* TX_ENABLE */
     /* geometry */
     R(0x4008, 0);                            /* GB_ENABLE */
-    if (o->mspos) {
-        /* all samples at the pixel centre (6/12), bounding box distances 6;
-           the power-on value 0 puts them all on the pixel corner */
+    {   /* always (MSPOS kept as a no-op option): all samples at the pixel
+           centre (6/12), bounding box distances 6. The power-on value 0 puts
+           them on the pixel corner, and samples exactly on the quad's edges
+           and diagonal then go missing. */
         R(0x4010, 0x66666666);               /* GB_MSPOS0 */
         R(0x4014, 0x06666666);               /* GB_MSPOS1 */
         R(0x4020, 0);                        /* GB_AA_CONFIG: no antialiasing */
@@ -243,15 +268,59 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     }
     R(0x43b0, clo ? 0 : r_min);              /* SC_CLIP_0_A */
     R(0x43b4, clo ? wide : r_max);           /* SC_CLIP_0_B */
-    if (o->edge >= 0) R(0x43a8, (uint32)o->edge); /* SC_EDGERULE */
+    /* SC_EDGERULE: triangles L-in, R-out, HT-in, HB-out (5), like OpenGL's
+       top-left rule, unless EDGE=n; after a power-on the diagonal of the fan
+       was left out without an explicit rule */
+    R(0x43a8, o->edge >= 0 ? (uint32)o->edge : 5u);
     R(0x43d0, 0xffff);                       /* SC_CLIP_RULE */
     R(0x43e8, 0xffffff);                     /* SC_SCREENDOOR: all samples */
     R(0x43a4, 0);                            /* SC_HYPERZ_EN */
     /* rasterizer: one colour, to pixel stack address 0 */
+    if (o->tex) {
+        /* one colour to pixel register 0, texture coordinate s,t,r,q to 1 */
+        R(0x4300, 4u | (1u << 7));           /* RS_COUNT: IT_COUNT 4, IC_COUNT 1 */
+        R(0x4304, 0);                        /* RS_INST_COUNT: 1 instruction */
+        R(0x4310, (0u << 13) | (1u << 16) | (2u << 19) | (3u << 22)); /* RS_IP_0: tex ptr 0, s,t,r,q = C0..C3; colour ptr 0 */
+        R(0x4330, (1u << 3) | (1u << 6) | (1u << 14)); /* RS_INST_0: tex 0 -> address 1, colour 0 -> address 0 */
+    } else {
     R(0x4300, 1u << 7);                      /* RS_COUNT: IC_COUNT 1 */
     R(0x4304, 0);                            /* RS_INST_COUNT: 1 instruction */
     R(0x4310, (4u << 13) | (4u << 16) | (4u << 19) | (5u << 22)); /* RS_IP_0: colour ptr 0, RGBA */
     R(0x4330, 1u << 14);                     /* RS_INST_0: colour 0 -> address 0 */
+    }
+    if (o->tex && o->texdbg == 1) {
+        /* TEXDBG=1: no texture unit at all; the pixel shader outputs the
+           interpolated texture coordinate (r1) as the colour: rgb = (s, t, 0) */
+        R(0x4104, 0);                        /* TX_ENABLE: none */
+        R(0x4600, 0);                        /* US_CONFIG: no texture code */
+        R(0x4604, 1);                        /* US_PIXSIZE: 2 registers */
+        R(0x4608, 1u << 6);                  /* US_CODE_OFFSET: ALU size 1 */
+        R(0x461c, 1u << 22);                 /* US_CODE_ADDR_3: ALU 0 (1), RGBA out */
+        R(0x46c0, 1u | (7u << 26));          /* US_ALU_RGB_ADDR_0: src0 = r1, omask rgb */
+        R(0x48c0, 0u | (21u << 7) | (20u << 14) | (1u << 30)); /* MAD src0.rgb, 1, 0 clamp */
+        R(0x47c0, 1u | (1u << 24));          /* US_ALU_ALPHA_ADDR_0: src0 = r1, omask a */
+        R(0x49c0, 17u | (17u << 7) | (16u << 14) | (1u << 30)); /* a = 1 */
+    } else if (o->tex) {
+        /* texture 0: 8x8 RGB565, point sampled, clamped to the last texel */
+        R(0x4100, 0);                        /* TX_INVALTAGS */
+        R(0x4400, 2u | (2u << 3) | (2u << 6) | (1u << 9) | (1u << 11)); /* TX_FILTER0_0: clamp s,t,r; point mag/min; no mip */
+        R(0x4440, 0);                        /* TX_FILTER1_0 */
+        R(0x4480, (TW - 1) | ((TH - 1) << 11) | (1u << 31)); /* TX_FORMAT0_0: 8x8, 1 level, use TXPITCH */
+        R(0x44c0, 6u | (5u << 9) | (2u << 12) | (1u << 15) | (0u << 18)); /* TX_FORMAT1_0: 5_6_5; a = 1, r = c2, g = c1, b = c0; 2D */
+        R(0x4500, texpitch - 1);             /* TX_FORMAT2_0: pitch in texels - 1 */
+        R(0x4540, texgpu);                   /* TX_OFFSET_0: linear, no swap */
+        R(0x4104, 1);                        /* TX_ENABLE: map 0 */
+        /* pixel shader: t = LD(r1); rgb = c0.rgb * t.rgb + 0, a = c0.a * t.a + 0 */
+        R(0x4600, 1u << 3);                  /* US_CONFIG: level 3 only, texture code on */
+        R(0x4604, 1);                        /* US_PIXSIZE: 2 registers */
+        R(0x4608, (1u << 6) | (1u << 18));   /* US_CODE_OFFSET: ALU size 1, TEX size 1 */
+        R(0x461c, 1u << 22);                 /* US_CODE_ADDR_3: ALU 0 (1), TEX 0 (1), RGBA out */
+        R(0x4620, 1u | (1u << 6) | (0u << 11) | (1u << 15)); /* US_TEX_INST_0: LD r1 <- map 0 at r1 */
+        R(0x46c0, 0u | (1u << 6) | (7u << 26)); /* US_ALU_RGB_ADDR_0: src0 = r0, src1 = r1, omask rgb */
+        R(0x48c0, 0u | (4u << 7) | (20u << 14) | (1u << 30)); /* US_ALU_RGB_INST_0: MAD src0.rgb, src1.rgb, 0 clamp */
+        R(0x47c0, 0u | (1u << 6) | (1u << 24)); /* US_ALU_ALPHA_ADDR_0: src0 = r0, src1 = r1, omask a */
+        R(0x49c0, 9u | (10u << 7) | (16u << 14) | (1u << 30)); /* US_ALU_ALPHA_INST_0: MAD src0.a, src1.a, 0 */
+    } else {
     /* pixel shader: rgb = c0.rgb * 1 + 0, a = c0.a * 1 + 0, to output */
     R(0x4600, 0);                            /* US_CONFIG: level 3 only, no texture code */
     R(0x4604, 0);                            /* US_PIXSIZE: 1 register */
@@ -261,6 +330,7 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x48c0, (o->konst ? 22u : 0u) | (21u << 7) | (20u << 14) | (1u << 30)); /* US_ALU_RGB_INST_0: MAD src0.rgb (or 0.5),1,0 clamp */
     R(0x47c0, 1u << 24);                     /* US_ALU_ALPHA_ADDR_0: src0 = 0, omask a */
     R(0x49c0, (o->konst ? 17u : 9u) | (17u << 7) | (16u << 14) | (1u << 30)); /* US_ALU_ALPHA_INST_0: MAD src0.a (or 1),1,0 */
+    }
     /* US_OUT_FMT_0: C4_8 or C_6_5_6; the CB takes C0..C3 as B, G, R, A */
     R(0x46a4, (fmt565 ? 10u : 0u) | (3u << 8) | (2u << 10) | (1u << 12) | (0u << 14));
     R(0x46b4, 0);                            /* US_W_FMT */
@@ -280,11 +350,14 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
            vectors got in[0] for both: one input address per instruction?) */
         #define PVS_ZERO(off) PVS_SRC(SRC_IN, (off), 4, 4, 4, 4)
         int zoff = o->vsdbg == 4 ? 0 : o->colloc;
-        const uint32 code[8] = {
+        const uint32 code[12] = {
             PVS_DST(VE_ADD, DST_OUT, 0), PVS_SRC(SRC_IN, 0, 0, 1, 2, 3), PVS_ZERO(0), PVS_ZERO(0),
             PVS_DST(VE_ADD, DST_OUT, 1), PVS_SRC(SRC_IN, o->colloc, 0, 1, 2, 3), PVS_ZERO(zoff), PVS_ZERO(zoff),
+            /* TEX: out[2] = in[texloc] + 0, texture coordinate 0 */
+            PVS_DST(VE_ADD, DST_OUT, 2), PVS_SRC(SRC_IN, o->texloc, 0, 1, 2, 3), PVS_ZERO(o->texloc), PVS_ZERO(o->texloc),
         };
-        uint32 c2[8]; for (int i = 0; i < 8; i++) c2[i] = code[i];
+        int ninst = o->tex ? 3 : 2;
+        uint32 c2[12]; for (int i = 0; i < 12; i++) c2[i] = code[i];
         /* VSDBG=1: colour = constant (1,0,1,1); 2: colour written to out[2] as well */
         if (o->vsdbg == 1) c2[5] = PVS_SRC(SRC_IN, o->colloc, 5, 4, 5, 5);
         if (o->vsdbg == 2) c2[4] = PVS_DST(VE_ADD, DST_OUT, 2);
@@ -295,9 +368,9 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         R(0x2080, 10u | (5u << 4) | (2u << 8) | (12u << 18)); /* VAP_CNTL: 10 slots, 5 controllers, 2 FPUs */
         R(0x2284, 0);                        /* VAP_PVS_STATE_FLUSH_REG: before new code */
         R(0x2200, 0);                        /* VAP_PVS_VECTOR_INDX_REG: code at 0 */
-        for (int i = 0; i < 8; i++) R(0x2204, c2[i]); /* VAP_PVS_VECTOR_DATA_REG */
-        R(0x22d0, 0u | (0u << 10) | (1u << 20)); /* VAP_PVS_CODE_CNTL_0: first 0, xyzw valid 0, last 1 */
-        R(0x22d8, 1);                        /* VAP_PVS_CODE_CNTL_1: last input use: 1 */
+        for (int i = 0; i < 4 * ninst; i++) R(0x2204, c2[i]); /* VAP_PVS_VECTOR_DATA_REG */
+        R(0x22d0, 0u | (0u << 10) | ((uint32)(ninst - 1) << 20)); /* VAP_PVS_CODE_CNTL_0: first 0, xyzw valid 0, last */
+        R(0x22d8, (uint32)(ninst - 1));      /* VAP_PVS_CODE_CNTL_1: last input use */
         R(0x22d4, 0);                        /* VAP_PVS_CONST_CNTL: no constants */
     }
     if (o->vapcntl && !o->vs) {
@@ -310,13 +383,18 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x20b0, (1u << 8) | (1u << 9));        /* VAP_VTE_CNTL: no viewport, xy and z final */
     R(0x221c, 1u << 16);                     /* VAP_CLIP_CNTL: no clipping */
     R(0x2090, 0x3);                          /* VAP_OUT_VTX_FMT_0: position, colour 0 */
-    R(0x2094, 0);                            /* VAP_OUT_VTX_FMT_1: no texture coords */
-    R(0x20b4, 8);                            /* VAP_VTX_SIZE: 8 dwords */
+    R(0x2094, o->tex ? 4 : 0);               /* VAP_OUT_VTX_FMT_1: texture 0 with 4 components, or none */
+    const int nf = o->tex ? 12 : 8;          /* floats per vertex: xyzw, rgba (, strq) */
+    R(0x20b4, (uint32)nf);                   /* VAP_VTX_SIZE */
     if (o->vs && o->vsdbg == 3)
         R(0x2150, 3u | (1u << 8) | (3u << 16) | (0u << 24) | (1u << 29)); /* position -> 1, colour -> 0 */
     else
-    R(0x2150, 3u | (3u << 16) | ((uint32)o->colloc << 24) | (1u << 29)); /* VAP_PROG_STREAM_CNTL_0: float4 -> 0, float4 -> colloc, last */
+    R(0x2150, 3u | (3u << 16) | ((uint32)o->colloc << 24) | (o->tex ? 0 : 1u << 29)); /* VAP_PROG_STREAM_CNTL_0: float4 -> 0, float4 -> colloc (, last) */
     R(0x21e0, 0xf688f688);                   /* VAP_PROG_STREAM_CNTL_EXT_0: xyzw, all written */
+    if (o->tex) {
+        R(0x2154, 3u | ((uint32)o->texloc << 8) | (1u << 13)); /* VAP_PROG_STREAM_CNTL_1: float4 -> texloc, last */
+        R(0x21e4, 0xf688);                   /* VAP_PROG_STREAM_CNTL_EXT_1 */
+    }
     R(0x21dc, 0);                            /* VAP_PSC_SGN_NORM_CNTL */
 
     /* the quad, as a triangle fan (or a list of two triangles) */
@@ -325,6 +403,7 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     const float va = o->blend ? 0.5f : 1.0f;
     float vc[4][4] = { { 1, 0.5f, 0.25f, va }, { 1, 0.5f, 0.25f, va },
                        { 1, 0.5f, 0.25f, va }, { 1, 0.5f, 0.25f, va } };
+    if (o->tex) for (int i = 0; i < 4; i++) vc[i][0] = vc[i][1] = vc[i][2] = 1.0f;
     if (o->gouraud) {
         static const float gc[4][3] = { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 }, { 1, 1, 1 } };
         for (int i = 0; i < 4; i++) for (int c = 0; c < 3; c++) vc[i][c] = gc[i][c];
@@ -337,14 +416,16 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     if (o->direct) {
         R(0x2084, vf);                       /* VAP_VF_CNTL: trigger */
     } else {
-        cbuf[cn++] = PKT3(0x35, 1 + nv * 8);
+        cbuf[cn++] = PKT3(0x35, 1 + nv * nf);
         cbuf[cn++] = vf;
     }
     for (int k = 0; k < nv; k++) {
         int i = ord[k];
-        uint32 v[8] = { fbits(vx[i]), fbits(vy[i]), fbits(0.0f), fbits(1.0f),
-                        fbits(vc[i][0]), fbits(vc[i][1]), fbits(vc[i][2]), fbits(vc[i][3]) };
-        for (int j = 0; j < 8; j++) {
+        static const float ts[4] = { 0, 1, 1, 0 }, tt[4] = { 0, 0, 1, 1 };
+        uint32 v[12] = { fbits(vx[i]), fbits(vy[i]), fbits(0.0f), fbits(1.0f),
+                         fbits(vc[i][0]), fbits(vc[i][1]), fbits(vc[i][2]), fbits(vc[i][3]),
+                         fbits(ts[i]), fbits(tt[i]), fbits(0.0f), fbits(1.0f) };
+        for (int j = 0; j < nf; j++) {
             if (o->direct) R(0x2000, v[j]);  /* VAP_PORT_DATA0 */
             else cbuf[cn++] = v[j];
         }
@@ -417,6 +498,19 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         float dst[3] = { ((dv >> 11) & 31) / 31.0f, ((dv >> 5) & 63) / 63.0f, (dv & 31) / 31.0f };
         for (int c = 0; c < 3; c++) {
             float sc = l0 * vc[i0][c] + l1 * vc[i1][c] + l2 * vc[i2][c];
+            if (o->tex && o->texdbg == 1) {
+                /* the coordinate itself: r = s, g = t, b = 0 (z of strq) */
+                float tco[3] = { (cx - X0) / (X1 - X0), (cy - Y0) / (Y1 - Y0), 0 };
+                sc = tco[c];
+            } else if (o->tex) {
+                /* point sampling at the pixel centre: s = (x - X0 + 0.5) / 32 */
+                int tx = (int)((cx - X0) / (X1 - X0) * TW), ty = (int)((cy - Y0) / (Y1 - Y0) * TH);
+                if (tx > TW - 1) tx = TW - 1;
+                if (ty > TH - 1) ty = TH - 1;
+                uint16 t = texel(tx, ty);
+                float tc[3] = { ((t >> 11) & 31) / 31.0f, ((t >> 5) & 63) / 63.0f, (t & 31) / 31.0f };
+                sc *= tc[c];
+            }
             float al = l0 * vc[i0][3] + l1 * vc[i1][3] + l2 * vc[i2][3];
             e[c] = o->blend ? sc * al + dst[c] * (1.0f - al) : sc;
             if (e[c] < 0) e[c] = 0;
@@ -485,6 +579,9 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "GOURAUD")) o.gouraud = 1;
             if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
             if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
+            if (!strcasecmp(argv[i], "TEX")) o.tex = 1;
+            if (!strncasecmp(argv[i], "TEXLOC=", 7)) o.texloc = atoi(argv[i] + 7) & 31;
+            if (!strncasecmp(argv[i], "TEXDBG=", 7)) o.texdbg = atoi(argv[i] + 7);
             if (!strncasecmp(argv[i], "VSDBG=", 6)) o.vsdbg = atoi(argv[i] + 6);
             if (!strncasecmp(argv[i], "SC=", 3)) {   /* SC=x0,y0,x1,y1 */
                 unsigned a, b, c, e;
@@ -495,6 +592,7 @@ int main(int argc, char **argv)
             if (!strncasecmp(argv[i], "EDGE=", 5)) o.edge = (int)strtoul(argv[i] + 5, NULL, 0);
             if (!strncasecmp(argv[i], "COL=", 4)) o.colloc = atoi(argv[i] + 4) & 31;
         }
+        if (o.tex && !o.texloc) o.texloc = o.vs ? 2 : 6;   /* bypass: texture 0 is GA input 6 */
         int rc = clear_test(res, d, &o);
         res->close(d);
         return rc;
