@@ -534,6 +534,22 @@ int r9200_w3d_draw_tris(MesaContext ctx, MesaDrawable d,
     IWarp3D->W3D_VertexPointer(d->w3d_ctx, xyz, 3 * sizeof(float), W3D_VERTEX_F_F_F, 0);
     IWarp3D->W3D_ColorPointer(d->w3d_ctx, rgba, 4, W3D_COLOR_UBYTE, W3D_CMODE_RGBA, 0);
 
+    /* The R200 Warp3D driver's array path draws with the texture state of
+       the last W3D_DrawTriangle call: without this, textures never show up,
+       and once a legacy draw has set one, later array draws keep using it
+       (texture, env, on/off). A zero-area legacy triangle with the current
+       texture (or none) brings that state up to date and draws nothing. */
+    {
+        W3D_Triangle tri;
+        r9200_memset(&tri, 0, sizeof(tri));
+        tri.v1.x = xyz[0]; tri.v1.y = xyz[1]; tri.v1.z = xyz[2]; tri.v1.w = 1.0f;
+        tri.v1.color.r = tri.v1.color.g = tri.v1.color.b = tri.v1.color.a = 1.0f;
+        tri.v2 = tri.v1;
+        tri.v3 = tri.v1;
+        tri.tex = wtex;
+        IWarp3D->W3D_DrawTriangle(d->w3d_ctx, &tri);
+    }
+
     if (is_indexed && indices) {
         IWarp3D->W3D_DrawElements(d->w3d_ctx, W3D_PRIMITIVE_TRIANGLES,
                                   W3D_INDEX_ULONG, (uint32)num_indices, (void *)indices);
