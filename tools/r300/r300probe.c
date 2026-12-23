@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [B32] [CSWAP=n] [BILINEAR] [MATRIX=n] [NOPERSP] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [B32] [CSWAP=n] [BILINEAR] [MATRIX=n] [NOPERSP] [ZTEST] [ZFUNC=n] [ZSCALE=f] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -49,6 +49,15 @@
  *                        scale, 2 rotate 90, 3 tilted perspective;
  *                        NOPERSP: GB_SELECT.W_SELECT = 1.0 (no perspective
  *                        correction) even with VIEWPORT / MATRIX;
+ *                        ZTEST: a 16-bit Z buffer in spare rows of the
+ *                        bitmap (cleared to 0xffff by the CPU), the quad
+ *                        with window z 0.25 (left) to 0.75 (right), then a
+ *                        flat blue quad at z 0.5 over it: with ZFUNC=n (1
+ *                        less, the default) the right half turns blue. The
+ *                        Z values are read back and checked (implies
+ *                        VIEWPORT); ZSCALE=f: SU_DEPTH_SCALE (default 2^24 - 1:
+ *                        depth is converted to 24-bit fixed point and the
+ *                        16-bit format keeps the top 16 bits);
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -155,7 +164,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp, b32, cswap, bilinear, matrix, nopersp; float wscale; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp, b32, cswap, bilinear, matrix, nopersp, ztest, zfunc; float wscale, zscale; };
 
 /* the TEX texture: 8x8 RGB565 in spare rows (TROW..) of the target bitmap.
    (A second bitmap, allocated and locked while the first was locked, was in
@@ -201,6 +210,15 @@ static void sample_tex(float s, float t, int bilinear, float out[3])
    Workbench), so the CPU reads a little-endian ARGB8888 dword with its two
    halves exchanged: ARGB ffff7f40 reads as 7f40ffff. (RB3D_COLORPITCH0's
    COLORENDIAN changed nothing.) halfswap() converts both ways. */
+/* ZB_ZSTENCILCNTL.ZFUNC: does a fragment at z pass against the stored zb? */
+static int zcmp(int f, float z, float zb)
+{
+    switch (f & 7) {
+    case 1: return z < zb;  case 2: return z <= zb; case 3: return z == zb;
+    case 4: return z >= zb; case 5: return z > zb;  case 6: return z != zb;
+    case 7: return 1;       default: return 0;
+    }
+}
 static uint32 halfswap(uint32 v) { return (v << 16) | (v >> 16); }
 
 /* a target pixel as the CPU reads it: RGB565, or ARGB8888 (halves swapped) */
@@ -243,7 +261,10 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     uint32 depth = IGraphics->GetBitMapAttr(wb->RastPort.BitMap, BMA_DEPTH);
     /* B32: a 16-bit bitmap twice as wide, used as a 64-pixel ARGB8888 target
        (a 32-bit bitmap was placed in main RAM, not VRAM) */
-    struct BitMap *bm = IGraphics->AllocBitMap(o->b32 ? 2 * W : W, o->tex ? TROW + TH : H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
+    /* ZTEST: the Z buffer after the texture rows, 2K aligned: up to 16 rows
+       of alignment (bytes per row >= 128) and 64 rows of Z */
+    enum { ZROW0 = TROW + TH, ZROWS = ZROW0 + 16 + H + 1 };
+    struct BitMap *bm = IGraphics->AllocBitMap(o->b32 ? 2 * W : W, o->ztest ? ZROWS : o->tex ? TROW + TH : H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
                                                wb->RastPort.BitMap);
     IIntuition->UnlockPubScreen(NULL, wb);
     if (!bm) { printf("AllocBitMap failed\n"); return 10; }
@@ -277,6 +298,20 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         printf("texture at row %d, GPU address %08lx, pitch %lu texels\n", TROW,
                (unsigned long)texgpu, (unsigned long)texpitch);
         if (texgpu & 31) { printf("texture not 32-byte aligned\n"); IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10; }
+    }
+
+    uint32 zgpu = 0, zpitch = 0;
+    volatile uint16 *zp = NULL;
+    if (o->ztest) {
+        zgpu = (gpu + ZROW0 * bpr + 2047) & ~2047u;
+        zpitch = bpr / 2;                    /* in 16-bit Z values */
+        zp = (volatile uint16 *)((uint8 *)base + (zgpu - gpu));
+        printf("Z buffer at GPU address %08lx, pitch %lu\n", (unsigned long)zgpu, (unsigned long)zpitch);
+        if (zgpu - gpu + H * bpr > (uint32)ZROWS * bpr || (zpitch & 3)) {
+            printf("Z buffer does not fit, or pitch not a multiple of 4\n");
+            IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10;
+        }
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) zp[y * zpitch + x] = 0xffff;
     }
 
     volatile uint16 *px16 = (volatile uint16 *)base;
@@ -326,8 +361,27 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x4e18, 0);                            /* RB3D_ROPCNTL */
     R(0x4e50, 0);                            /* RB3D_DITHER_CTL */
     /* no Z, stencil, fog, alpha test, textures */
+    if (o->ztest) {
+        /* 16-bit integer Z, linear, no hierarchical Z, compression or fast
+           fill; depth from the scan converter's plane equation, Z test at
+           the bottom of the pipe */
+        R(0x4f18, 0x3);                      /* ZB_ZCACHE_CTLSTAT: flush + free */
+        R(0x4f10, 0);                        /* ZB_FORMAT: 16-bit integer Z */
+        R(0x4f14, 0);                        /* ZB_ZTOP: Z after the fog unit */
+        R(0x4f1c, 0);                        /* ZB_BW_CNTL: nothing */
+        R(0x4f20, zgpu);                     /* ZB_DEPTHOFFSET */
+        R(0x4f24, zpitch);                   /* ZB_DEPTHPITCH: pitch, not tiled, no swap */
+        R(0x4f60, 0);                        /* ZB_DEPTHXY_OFFSET */
+        R(0x4f08, 0);                        /* ZB_STENCILREFMASK */
+        R(0x4bd8, 0);                        /* FG_DEPTH_SRC: scan converter */
+        R(0x42c0, fbits(o->zscale));         /* SU_DEPTH_SCALE */
+        R(0x42c4, 0);                        /* SU_DEPTH_OFFSET */
+        R(0x4f04, (uint32)(o->zfunc & 7));   /* ZB_ZSTENCILCNTL: ZFUNC */
+        R(0x4f00, 0x6);                      /* ZB_CNTL: Z test and Z writes */
+    } else {
     R(0x4f00, 0);                            /* ZB_CNTL */
     R(0x4f04, 0);                            /* ZB_ZSTENCILCNTL */
+    }
     R(0x4bc0, 0);                            /* FG_FOG_BLEND */
     R(0x4bd4, 0);                            /* FG_ALPHA_FUNC */
     R(0x4104, 0);                            /* TX_ENABLE */
@@ -563,12 +617,6 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     int nv = o->list ? 6 : 4;
     const float vx[4] = { X0, X1, X1, X0 }, vy[4] = { Y0, Y0, Y1, Y1 };
     uint32 vf = (o->list ? 4u : 5u) | (3u << 4) | ((uint32)nv << 16); /* VAP_VF_CNTL: vertex data */
-    if (o->direct) {
-        R(0x2084, vf);                       /* VAP_VF_CNTL: trigger */
-    } else {
-        cbuf[cn++] = PKT3(0x35, 1 + nv * nf);
-        cbuf[cn++] = vf;
-    }
     static const float ts[4] = { 0, 1, 1, 0 }, tt[4] = { 0, 0, 1, 1 };
     /* MATRIX: object-space corners, and where the model expects them on the
        bitmap (window x, y and 1/w for perspective-correct interpolation) */
@@ -586,6 +634,15 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             printf("vertex %d: window %.2f, %.2f, w %.3f\n", i, mwx[i], mwy[i], c[3]);
         }
     }
+    /* ZTEST: the second quad, flat blue */
+    float vc2[4] = { 0, 0, 1, va };
+    for (int pass = 0; pass <= o->ztest; pass++) {
+    if (o->direct) {
+        R(0x2084, vf);                       /* VAP_VF_CNTL: trigger */
+    } else {
+        cbuf[cn++] = PKT3(0x35, 1 + nv * nf);
+        cbuf[cn++] = vf;
+    }
     for (int k = 0; k < nv; k++) {
         int i = ord[k];
         float pos[4] = { vx[i], vy[i], 0.0f, 1.0f };
@@ -595,20 +652,25 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             /* window -> GL clip coordinates; CLIPZ: z from -0.5 (left) to 3 (right) */
             float w = o->wscale > 0 ? o->wscale : 1.0f;
             float nz = o->zramp ? (vx[i] == X0 ? -0.5f : 3.0f) : 0.0f;
+            /* ZTEST: window z 0.25 -> 0.75 (first quad), 0.5 (second) */
+            if (o->ztest) nz = pass ? 0.0f : (vx[i] == X0 ? -0.5f : 0.5f);
             pos[0] = (vx[i] - W / 2.0f) / (W / 2.0f) * w;
             pos[1] = (H / 2.0f - vy[i]) / (H / 2.0f) * w;
             pos[2] = nz * w;
             pos[3] = w;
         }
+        const float *col = pass ? vc2 : vc[i];
         uint32 v[12] = { fbits(pos[0]), fbits(pos[1]), fbits(pos[2]), fbits(pos[3]),
-                         fbits(vc[i][0]), fbits(vc[i][1]), fbits(vc[i][2]), fbits(vc[i][3]),
+                         fbits(col[0]), fbits(col[1]), fbits(col[2]), fbits(col[3]),
                          fbits(ts[i]), fbits(tt[i]), fbits(0.0f), fbits(1.0f) };
         for (int j = 0; j < nf; j++) {
             if (o->direct) R(0x2000, v[j]);  /* VAP_PORT_DATA0 */
             else cbuf[cn++] = v[j];
         }
     }
+    }
     R(0x4e4c, 0xa);                          /* flush + free the colour cache */
+    if (o->ztest) R(0x4f18, 0x3);            /* flush + free the Z cache */
     printf("submitting %d dwords\n", cn);
 
     res->lock(d);
@@ -748,6 +810,14 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             if (cx > xclip + 1.0f && PX(x, y) != marker) { if (!leaked++ && !bad) { wx = x; wy = y; } }
             continue;
         }
+        /* ZTEST: the first quad's window z at the pixel centre, and whether
+           the blue quad (z 0.5) passes ZFUNC against it */
+        float z1 = 0.25f + 0.5f * (cx - X0) / (X1 - X0);
+        int ztfirst = 1, ztwin = 0;
+        if (o->ztest) {
+            ztfirst = zcmp(o->zfunc, z1, 1.0f);              /* against the clear value */
+            ztwin = zcmp(o->zfunc, 0.5f, ztfirst ? z1 : 1.0f);
+        }
         int t1 = (cy - Y0) <= (cx - X0) ? 1 : 3;      /* second vertex of the triangle */
         int i0 = 0, i1 = t1, i2 = 2;
         float x0 = vx[i0], y0 = vy[i0], x1 = vx[i1], y1 = vy[i1], x2 = vx[i2], y2 = vy[i2];
@@ -780,6 +850,17 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             }
             float al = l0 * vc[i0][3] + l1 * vc[i1][3] + l2 * vc[i2][3];
             e[c] = o->blend ? sc * al + dst[c] * (1.0f - al) : sc;
+            if (!ztfirst) e[c] = dst[c];                     /* first quad failed */
+            if (ztwin) {
+                /* the blue quad passed the Z test: over the first one */
+                float s2 = vc2[c];
+                if (o->tex && o->texdbg != 1) {
+                    float tc[3];
+                    sample_tex((cx - X0) / (X1 - X0), (cy - Y0) / (Y1 - Y0), o->bilinear, tc);
+                    s2 *= tc[c];
+                }
+                e[c] = o->blend ? s2 * vc2[3] + e[c] * (1.0f - vc2[3]) : s2;
+            }
             if (e[c] < 0) e[c] = 0;
             if (e[c] > 1) e[c] = 1;
         }
@@ -795,6 +876,37 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         if (badpx && !bad++) { wx = x; wy = y; }
     }
     if (o->clipz) printf("clipping: far plane at x = %.2f; %d pixels drawn beyond it\n", xclip, leaked);
+    if (o->ztest) {
+        /* Z read back: outside the quad 0xffff; inside, the winner's z (the
+           first quad wherever the blue one failed) times 65535. The values
+           are compared as read and byte-swapped. */
+        int zerr[2] = { 0, 0 }, zbad[2] = { 0, 0 }, zfx[2] = { -1, -1 }, zfy[2] = { -1, -1 };
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            float cx = x + 0.5f;
+            int in = x >= X0 && x < X1 && y >= Y0 && y < Y1;
+            float z1 = 0.25f + 0.5f * (cx - X0) / (X1 - X0);
+            int firstpass = zcmp(o->zfunc, z1, 1.0f);
+            int win = zcmp(o->zfunc, 0.5f, firstpass ? z1 : 1.0f);
+            int want = !in ? 0xffff : win ? 32768 : firstpass ? (int)(z1 * 65535.0f + 0.5f) : 0xffff;
+            uint16 v = zp[y * zpitch + x];
+            uint16 vs = (uint16)((v << 8) | (v >> 8));
+            int got[2] = { v, vs };
+            for (int k = 0; k < 2; k++) {
+                int dz = got[k] > want ? got[k] - want : want - got[k];
+                if (in && dz > zerr[k]) zerr[k] = dz;
+                if (dz > 16 && !zbad[k]++) { zfx[k] = x; zfy[k] = y; }
+            }
+        }
+        printf("Z buffer: as read: max error %d, %d off by more than 16 (first at %d,%d)\n",
+               zerr[0], zbad[0], zfx[0], zfy[0]);
+        printf("          swapped: max error %d, %d off by more than 16 (first at %d,%d)\n",
+               zerr[1], zbad[1], zfx[1], zfy[1]);
+        printf("          row %d, x %d %d %d %d %d %d:", (Y0 + Y1) / 2, X0 - 1, X0, X0 + 8, 31, 32, X1 - 1);
+        const int sx[6] = { X0 - 1, X0, X0 + 8, 31, 32, X1 - 1 };
+        for (int k = 0; k < 6; k++) printf(" %04x", (unsigned)zp[((Y0 + Y1) / 2) * zpitch + sx[k]]);
+        printf("\n");
+        if (zbad[0] && zbad[1]) bad++;
+    }
     bad += leaked;
     printf("expected colours: max error r %d g %d b %d (of %s); %d pixels off by more than %s",
            maxerr[0], maxerr[1], maxerr[2], b32 ? "255" : "31/63/31", bad, b32 ? (o->bilinear ? "5" : "2") : "1 (g 2)");
@@ -803,7 +915,8 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     printf("corners: %0*lx %0*lx %0*lx %0*lx\n", hexw, (unsigned long)PX(X0, Y0), hexw, (unsigned long)PX(X1 - 1, Y0),
            hexw, (unsigned long)PX(X1 - 1, Y1 - 1), hexw, (unsigned long)PX(X0, Y1 - 1));
     #undef PX
-    if (!bad && inside) { IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 0; }
+    /* ZTEST: every pixel is modelled, an empty quad can be right (ZFUNC never) */
+    if (!bad && (inside || o->ztest)) { IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 0; }
     IGraphics->UnlockBitMap(lock);
     IGraphics->FreeBitMap(bm);
     return 5;
@@ -830,6 +943,7 @@ int main(int argc, char **argv)
         struct copts o = { 0 };
         o.edge = -1; o.sc0 = -1;
         o.colloc = 2;                        /* bypass: position 0, colour 0 = vector 2 */
+        o.zfunc = 1; o.zscale = 16777215.0f;
         for (int i = 2; i < argc; i++) {
             if (!strcasecmp(argv[i], "OPEN")) o.open = 1;
             if (!strcasecmp(argv[i], "FMT565")) o.fmt565 = 1;
@@ -851,6 +965,9 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
             if (!strcasecmp(argv[i], "TEX")) o.tex = 1;
             if (!strcasecmp(argv[i], "NOPERSP")) o.nopersp = 1;
+            if (!strcasecmp(argv[i], "ZTEST")) { o.ztest = 1; o.vp = 1; }
+            if (!strncasecmp(argv[i], "ZFUNC=", 6)) o.zfunc = atoi(argv[i] + 6) & 7;
+            if (!strncasecmp(argv[i], "ZSCALE=", 7)) o.zscale = (float)atof(argv[i] + 7);
             if (!strncasecmp(argv[i], "MATRIX=", 7)) { o.matrix = atoi(argv[i] + 7); o.vs = 1; o.colloc = 1; o.vp = 1; }
             if (!strcasecmp(argv[i], "B32")) o.b32 = 1;
             if (!strcasecmp(argv[i], "BILINEAR")) o.bilinear = 1;
@@ -871,6 +988,7 @@ int main(int argc, char **argv)
             if (!strncasecmp(argv[i], "EDGE=", 5)) o.edge = (int)strtoul(argv[i] + 5, NULL, 0);
             if (!strncasecmp(argv[i], "COL=", 4)) o.colloc = atoi(argv[i] + 4) & 31;
         }
+        if (o.ztest && (o.matrix || o.zramp || o.addrtest)) { printf("ZTEST does not go with MATRIX, CLIPZ, ZRAMP or ADDR\n"); res->close(d); return 10; }
         if (o.tex && !o.texloc) o.texloc = o.vs ? 2 : 6;   /* bypass: texture 0 is GA input 6 */
         int rc = clear_test(res, d, &o);
         res->close(d);
