@@ -541,6 +541,13 @@ struct MesaDrawableImpl {
     uint32_t       r300_heap_size;
     uint32_t       r300_heap_used;
     uint32_t       r300_heap_gen;
+    /* 16-bit Z buffer between the colour buffer and the heap. The CPU's
+       float depth buffer and it are each either current or stale */
+    int            r300_z_ok;       /* GPU Z buffer usable */
+    uint32_t       r300_z_off;      /* bytes into hw_bitmap, 2K aligned */
+    uint32_t       r300_z_pitch;    /* in Z values, multiple of 16 */
+    int            r300_z_gpu_valid;
+    int            r300_z_cpu_valid;
     uint64_t       frame_count;
 };
 
@@ -811,7 +818,7 @@ void r9200_r300_drawable_resize(MesaDrawable d);
 void r9200_r300_sync_from_cpu(MesaDrawable d);
 void r9200_r300_sync_to_cpu(MesaDrawable d);
 int  r9200_r300_present(MesaDrawable d);
-int  r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask);
+int  r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask, GLbitfield *left);
 int  r9200_r300_draw_tris(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sampler *samp,
                           const R9200DrawVert *verts, int num_verts,
                           const uint32_t *indices, int num_indices, int use_tex);

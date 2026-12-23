@@ -242,8 +242,10 @@ static void submit_tris(MesaContext ctx, R9200RenderTarget *rt,
         }
     }
 
-    /* CPU fallback path: ensure coherent backbuffer first */
-    if (rt->is_default_fbo && rt->drawable && rt->drawable->hw_dirty)
+    /* CPU fallback path: ensure coherent backbuffer first (on the R300
+       also the depth buffer, which may be newer on the GPU) */
+    if (rt->is_default_fbo && rt->drawable &&
+        (rt->drawable->hw_dirty || !rt->drawable->r300_z_cpu_valid))
         r9200_w3d_sync_to_cpu(rt->drawable);
 
     r9200_sw_draw_tris(ctx, rt, tex, samp,
@@ -255,6 +257,8 @@ static void submit_tris(MesaContext ctx, R9200RenderTarget *rt,
     if (rt->is_default_fbo && rt->drawable) {
         rt->drawable->cpu_dirty = 1;
         rt->drawable->hw_dirty  = 0;
+        if (ctx->depth_test && ctx->depth_mask)
+            rt->drawable->r300_z_gpu_valid = 0;
     }
     ctx->sw_draws++;
 }

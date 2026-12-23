@@ -165,6 +165,8 @@ static int drawable_alloc_cpu(MesaDrawable d, int w, int h)
     d->height = h;
     d->cpu_dirty = 0;
     d->hw_dirty  = 0;
+    d->r300_z_cpu_valid = 1;   /* depth starts out on the CPU (all 1.0) */
+    d->r300_z_gpu_valid = 0;
     return 1;
 }
 

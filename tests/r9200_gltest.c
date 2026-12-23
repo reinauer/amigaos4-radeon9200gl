@@ -4,6 +4,8 @@
  * Opens mesa.library 1.2, creates a Workbench window + GLES 3.0 context using
  * the exact same TagItem lifecycle as PdfCraft/egui-wgpu, prints GL strings,
  * and renders a textured + vertex-colored quad until the window is closed.
+ * With DEPTH it also draws two intersecting quads with the depth test on
+ * (red tilted in z, blue flat): red in front left of the crossing, blue right.
  */
 #include <stdio.h>
 #include <stdint.h>
@@ -23,8 +25,9 @@ struct IntuitionIFace *IIntuition    = NULL;
 struct Library        *MesaBase      = NULL;
 struct MesaIFace      *IMesa         = NULL;
 
-int main(void)
+int main(int argc, char **argv)
 {
+    int depth_scene = argc > 1 && !strcmp(argv[1], "DEPTH");
     struct Window *win = NULL;
     MesaDrawable drawable = NULL;
     MesaContext ctx = NULL;
@@ -178,6 +181,54 @@ int main(void)
     IMesa->glEnableVertexAttribArray(2);
     IMesa->glVertexAttribIPointer(2, 1, GL_UNSIGNED_INT, 20, (const void *)16);
 
+    /* DEPTH: two quads in clip space, position xyz + colour rgba */
+    GLuint zprog = 0, zvao = 0, zbufs[2] = { 0, 0 };
+    if (depth_scene) {
+        const char *zvs =
+            "#version 300 es\n"
+            "layout(location = 0) in vec3 a_pos;\n"
+            "layout(location = 1) in vec4 a_col;\n"
+            "out vec4 v_col;\n"
+            "void main() { gl_Position = vec4(a_pos, 1.0); v_col = a_col; }\n";
+        const char *zfs =
+            "#version 300 es\n"
+            "precision mediump float;\n"
+            "in vec4 v_col;\n"
+            "out vec4 o;\n"
+            "void main() { o = v_col; }\n";
+        GLuint a = IMesa->glCreateShader(GL_VERTEX_SHADER);
+        IMesa->glShaderSource(a, 1, &zvs, NULL);
+        IMesa->glCompileShader(a);
+        GLuint b = IMesa->glCreateShader(GL_FRAGMENT_SHADER);
+        IMesa->glShaderSource(b, 1, &zfs, NULL);
+        IMesa->glCompileShader(b);
+        zprog = IMesa->glCreateProgram();
+        IMesa->glAttachShader(zprog, a);
+        IMesa->glAttachShader(zprog, b);
+        IMesa->glLinkProgram(zprog);
+        static const float zv[8][7] = {
+            /* red: z -0.5 on the left to 0.5 on the right */
+            { -0.8f, -0.6f, -0.5f, 1, 0, 0, 1 }, { 0.4f, -0.6f, 0.5f, 1, 0, 0, 1 },
+            {  0.4f,  0.4f,  0.5f, 1, 0, 0, 1 }, { -0.8f, 0.4f, -0.5f, 1, 0, 0, 1 },
+            /* blue: z 0 */
+            { -0.4f, -0.4f, 0.0f, 0, 0, 1, 1 }, { 0.8f, -0.4f, 0.0f, 0, 0, 1, 1 },
+            {  0.8f,  0.6f, 0.0f, 0, 0, 1, 1 }, { -0.4f, 0.6f, 0.0f, 0, 0, 1, 1 },
+        };
+        static const uint32_t zi[12] = { 0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7 };
+        IMesa->glGenVertexArrays(1, &zvao);
+        IMesa->glBindVertexArray(zvao);
+        IMesa->glGenBuffers(2, zbufs);
+        IMesa->glBindBuffer(GL_ARRAY_BUFFER, zbufs[0]);
+        IMesa->glBufferData(GL_ARRAY_BUFFER, sizeof(zv), zv, GL_STATIC_DRAW);
+        IMesa->glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, zbufs[1]);
+        IMesa->glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(zi), zi, GL_STATIC_DRAW);
+        IMesa->glEnableVertexAttribArray(0);
+        IMesa->glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, 28, (const void *)0);
+        IMesa->glEnableVertexAttribArray(1);
+        IMesa->glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, 28, (const void *)12);
+        IMesa->glBindVertexArray(vao);
+    }
+
     int running = 1;
     while (running) {
         int iw = win->Width - win->BorderLeft - win->BorderRight;
@@ -191,10 +242,20 @@ int main(void)
 
         IMesa->glViewport(0, 0, iw, ih);
         IMesa->glClearColor(0.12f, 0.14f, 0.18f, 1.0f);
-        IMesa->glClear(GL_COLOR_BUFFER_BIT);
+        IMesa->glClearDepthf(1.0f);
+        IMesa->glClear(GL_COLOR_BUFFER_BIT | (depth_scene ? GL_DEPTH_BUFFER_BIT : 0));
         IMesa->glUseProgram(prog);
+        IMesa->glBindVertexArray(vao);
         IMesa->glUniform1i(IMesa->glGetUniformLocation(prog, "u_tex"), 0);
         IMesa->glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_INT, (const void *)0);
+        if (depth_scene) {
+            IMesa->glEnable(GL_DEPTH_TEST);
+            IMesa->glDepthFunc(GL_LESS);
+            IMesa->glUseProgram(zprog);
+            IMesa->glBindVertexArray(zvao);
+            IMesa->glDrawElements(GL_TRIANGLES, 12, GL_UNSIGNED_INT, (const void *)0);
+            IMesa->glDisable(GL_DEPTH_TEST);
+        }
         IMesa->MesaSwapBuffers(drawable);
 
         IExec->WaitPort(win->UserPort);

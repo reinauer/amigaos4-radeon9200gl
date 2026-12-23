@@ -19,7 +19,7 @@ int r9200_debug_level = 0;
 int r9200_force_sw = 0;
 int r9200_no_fastpath = 0;
 int r9200_no_srgb = 0;
-int r9200_r300_enable = 0;
+int r9200_r300_enable = 1;   /* MESA_R9200_R300=0 turns the R300 backend off */
 
 /* --------------------------------------------------------------------------
  * Memory allocation (Exec AllocVecTags on OS4, malloc/free on host)

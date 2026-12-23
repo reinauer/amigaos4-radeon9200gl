@@ -85,6 +85,8 @@ void r9200_sw_clear(MesaContext ctx, R9200RenderTarget *rt, GLbitfield mask)
     if (rt->is_default_fbo && rt->drawable) {
         rt->drawable->cpu_dirty = 1;
         rt->drawable->hw_dirty  = 0;
+        if ((mask & GL_DEPTH_BUFFER_BIT) && ctx->depth_mask)
+            rt->drawable->r300_z_gpu_valid = 0;   /* R300: its Z buffer is stale */
     }
 }
 

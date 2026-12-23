@@ -21,12 +21,14 @@
  *   - one texture modulated by the vertex colour, or the vertex colour alone;
  *     GL blend factors and equations (no constant colour), colour mask,
  *     scissor; face culling is done on the CPU;
+ *   - a 16-bit Z buffer in the same bitmap, between the colour buffer and
+ *     the heap: the depth test and depth clears run on the GPU. The CPU's
+ *     float depth buffer is copied over whenever a draw changes sides;
  *   - every draw locks the bitmap, submits, waits for the GPU to go idle and
- *     unlocks. Depth and stencil tests, alpha test and anything else not
- *     listed fall back to the CPU rasterizer (the depth buffer stays on the
- *     CPU).
+ *     unlocks. Stencil and alpha tests, polygon offset and anything else not
+ *     listed fall back to the CPU rasterizer.
  *
- * Off unless MESA_R9200_R300=1 is set, while it is new.
+ * On when the chip is detected; MESA_R9200_R300=0 turns it off.
  */
 #include "r9200_internal.h"
 #include "r9200_libc.h"
@@ -233,11 +235,17 @@ int r9200_r300_drawable_init(MesaDrawable d)
 
     r300_pipe_reset();
 
-    /* rows for the heap (plus 2K alignment), within a 4096-row bitmap */
+    /* rows for the Z buffer and the heap (each 2K aligned), within a
+       4096-row bitmap */
     uint32_t est_bpr = ((uint32_t)d->width * (uint32_t)bpp + 63) & ~63u;
+    uint32_t zpitch = ((uint32_t)d->width + 15) & ~15u;
+    uint32_t zbytes = zpitch * 2 * (uint32_t)d->height;
+    uint32_t zrows = (zbytes + 2048) / est_bpr + 1;
     uint32_t heap_rows = (R300_HEAP_BYTES + 2048) / est_bpr + 1;
-    if ((uint32_t)d->height + heap_rows > 4096)
-        heap_rows = (uint32_t)d->height < 4096 ? 4096 - (uint32_t)d->height : 0;
+    if ((uint32_t)d->height + zrows > 4096) zrows = 0;
+    if ((uint32_t)d->height + zrows + heap_rows > 4096)
+        heap_rows = 4096 - (uint32_t)d->height - zrows;
+    heap_rows += zrows;                      /* allocated together */
 
     d->hw_bitmap = IGraphics->AllocBitMap((uint32)d->width, (uint32)d->height + heap_rows, depth,
                                           BMF_DISPLAYABLE | BMF_MINPLANES | BMF_CLEAR, fbm);
@@ -256,21 +264,33 @@ int r9200_r300_drawable_init(MesaDrawable d)
         return 0;
     }
     uint32_t total = ((uint32_t)d->height + heap_rows) * bpr;
-    uint32_t hoff = (((gpu + (uint32_t)d->height * bpr) + 2047) & ~2047u) - gpu;
+    uint32_t zoff = (((gpu + (uint32_t)d->height * bpr) + 2047) & ~2047u) - gpu;
+    uint32_t hoff = zoff;
+    d->r300_z_ok = 0;
+    if (zrows && zoff + zbytes <= total) {
+        d->r300_z_off = zoff;
+        d->r300_z_pitch = zpitch;
+        d->r300_z_ok = 1;
+        hoff = (((gpu + zoff + zbytes) + 2047) & ~2047u) - gpu;
+    }
+    d->r300_z_gpu_valid = 0;                 /* the CPU's depth buffer is current */
+    d->r300_z_cpu_valid = 1;
     d->r300_bpp = bpp;
     d->r300_heap_off = hoff;
     d->r300_heap_size = total > hoff + 4096 ? total - hoff : 0;
     d->r300_heap_used = 0;
     d->r300_heap_gen = s_heap_gen++;
     d->r300_tex_ok = d->r300_heap_size ? r300_probe_byte_order(d, base, gpu) : 0;
+    if (!d->r300_tex_ok) d->r300_z_ok = 0;   /* its copies need the byte order */
     IGraphics->UnlockBitMap(lock);
 
     d->r300_active = 1;
     d->hw_dirty = 0;
-    R9200_LOG(1, "R300: drawable %ldx%ld, %ld-bit, texture heap %lu KB%s",
+    R9200_LOG(1, "R300: drawable %ldx%ld, %ld-bit, texture heap %lu KB%s%s",
               (long)d->width, (long)d->height, (long)(bpp * 8),
               (unsigned long)(d->r300_heap_size >> 10),
-              d->r300_tex_ok ? "" : " (textures on the CPU)");
+              d->r300_tex_ok ? "" : " (textures on the CPU)",
+              d->r300_z_ok ? ", Z buffer" : " (depth on the CPU)");
     return 1;
 }
 
@@ -300,16 +320,29 @@ void r9200_r300_sync_from_cpu(MesaDrawable d)
     d->cpu_dirty = 0;
 }
 
+static void r300_z_download(MesaDrawable d, uint8_t *base);
+
 void r9200_r300_sync_to_cpu(MesaDrawable d)
 {
     struct RastPort rp;
-    if (!d || !d->r300_active || !d->cpu_color || !d->hw_dirty) return;
+    if (!d || !d->r300_active || !d->cpu_color) return;
     /* every draw waited for the GPU to go idle */
-    IGraphics->InitRastPort(&rp);
-    rp.BitMap = d->hw_bitmap;
-    IGraphics->ReadPixelArray(&rp, 0, 0, d->cpu_color, 0, 0, (uint32)(d->width * 4),
-                              PIXF_R8G8B8A8, (uint32)d->width, (uint32)d->height);
-    d->hw_dirty = 0;
+    if (d->hw_dirty) {
+        IGraphics->InitRastPort(&rp);
+        rp.BitMap = d->hw_bitmap;
+        IGraphics->ReadPixelArray(&rp, 0, 0, d->cpu_color, 0, 0, (uint32)(d->width * 4),
+                                  PIXF_R8G8B8A8, (uint32)d->width, (uint32)d->height);
+        d->hw_dirty = 0;
+    }
+    if (!d->r300_z_cpu_valid && d->cpu_depth) {
+        uint8_t *base; uint32_t bpr, gpu;
+        APTR lock = r300_lock(d, &base, &bpr, &gpu);
+        if (lock) {
+            r300_z_download(d, base);
+            IGraphics->UnlockBitMap(lock);
+        }
+        d->r300_z_cpu_valid = 1;
+    }
 }
 
 int r9200_r300_present(MesaDrawable d)
@@ -470,6 +503,8 @@ typedef struct {
     uint32_t blendcntl;
     uint32_t chmask;
     int      sx0, sy0, sx1, sy1;             /* scissor, inclusive, target pixels */
+    int      ztest, zwrite;
+    uint32_t zfunc, zgpu, zpitch;
 } DrawState;
 
 static void emit_draw_state(CmdBuf *c, MesaDrawable d, uint32_t cgpu, uint32_t cpitch, uint32_t cfmt,
@@ -489,6 +524,24 @@ static void emit_draw_state(CmdBuf *c, MesaDrawable d, uint32_t cgpu, uint32_t c
     uint32_t cmax = (uint32_t)(d->width - 1 + R300_SC_OFS) | ((uint32_t)(d->height - 1 + R300_SC_OFS) << 13);
     R(c, 0x43b0, cmin);                      /* SC_CLIP_0_A */
     R(c, 0x43b4, cmax);                      /* SC_CLIP_0_B */
+    if (s->ztest) {
+        /* 16-bit integer Z, linear, no hierarchical Z or compression; depth
+           from the scan converter. SU_DEPTH_SCALE 2^24 - 1: depth becomes
+           24-bit fixed point, of which the 16-bit format keeps the top bits */
+        R(c, 0x4f18, 0x3);                   /* ZB_ZCACHE_CTLSTAT: flush + free */
+        R(c, 0x4f10, 0);                     /* ZB_FORMAT: 16-bit integer Z */
+        R(c, 0x4f14, 0);                     /* ZB_ZTOP */
+        R(c, 0x4f1c, 0);                     /* ZB_BW_CNTL */
+        R(c, 0x4f20, s->zgpu);               /* ZB_DEPTHOFFSET */
+        R(c, 0x4f24, s->zpitch);             /* ZB_DEPTHPITCH: linear, no swap */
+        R(c, 0x4f60, 0);                     /* ZB_DEPTHXY_OFFSET */
+        R(c, 0x4f08, 0);                     /* ZB_STENCILREFMASK */
+        R(c, 0x4bd8, 0);                     /* FG_DEPTH_SRC */
+        R(c, 0x42c0, fbits(16777215.0f));    /* SU_DEPTH_SCALE */
+        R(c, 0x42c4, 0);                     /* SU_DEPTH_OFFSET */
+        R(c, 0x4f04, s->zfunc);              /* ZB_ZSTENCILCNTL: ZFUNC */
+        R(c, 0x4f00, 2u | (s->zwrite ? 4u : 0)); /* ZB_CNTL: Z test (and writes) */
+    }
     if (s->use_tex) {
         /* rasterizer: colour to pixel register 0, texture coordinate to 1 */
         R(c, 0x4300, 4u | (1u << 7));        /* RS_COUNT */
@@ -597,6 +650,57 @@ static int r300_probe_byte_order(MesaDrawable d, uint8_t *base, uint32_t gpu)
     return 1;
 }
 
+/* The Z buffer as the CPU sees it: per dword two 16-bit values, z0 in VRAM
+   bytes 0-1 and z1 in 2-3 (little-endian), the CPU's byte i being VRAM
+   byte perm[i]. */
+static void r300_z_download(MesaDrawable d, uint8_t *base)
+{
+    const uint8_t *p = d->r300_perm;
+    for (int y = 0; y < d->height; y++) {
+        const volatile uint32_t *row = (const volatile uint32_t *)(base + d->r300_z_off +
+                                                                   (uint32_t)y * d->r300_z_pitch * 2);
+        float *dst = d->cpu_depth + (size_t)y * (size_t)d->width;
+        for (int x = 0; x < d->width; x += 2) {
+            uint32_t v = row[x >> 1];
+            uint8_t vb[4];
+            for (int i = 0; i < 4; i++) vb[p[i]] = (uint8_t)(v >> (24 - 8 * i));
+            dst[x] = (float)(vb[0] | (vb[1] << 8)) * (1.0f / 65535.0f);
+            if (x + 1 < d->width) dst[x + 1] = (float)(vb[2] | (vb[3] << 8)) * (1.0f / 65535.0f);
+        }
+    }
+}
+
+static void r300_z_upload(MesaDrawable d, uint8_t *base)
+{
+    const uint8_t *p = d->r300_perm;
+    for (int y = 0; y < d->height; y++) {
+        volatile uint32_t *row = (volatile uint32_t *)(base + d->r300_z_off + (uint32_t)y * d->r300_z_pitch * 2);
+        const float *src = d->cpu_depth + (size_t)y * (size_t)d->width;
+        for (int x = 0; x < d->width; x += 2) {
+            uint32_t z0 = (uint32_t)(r9200_clampf(src[x], 0.0f, 1.0f) * 65535.0f + 0.5f);
+            uint32_t z1 = x + 1 < d->width ? (uint32_t)(r9200_clampf(src[x + 1], 0.0f, 1.0f) * 65535.0f + 0.5f) : 0xffff;
+            uint8_t vb[4] = { (uint8_t)z0, (uint8_t)(z0 >> 8), (uint8_t)z1, (uint8_t)(z1 >> 8) };
+            uint32_t v = 0;
+            for (int i = 0; i < 4; i++) v |= (uint32_t)vb[p[i]] << (24 - 8 * i);
+            row[x >> 1] = v;
+        }
+    }
+}
+
+static uint32_t gl_zfunc(GLenum f)
+{
+    switch (f) {
+        case GL_NEVER:    return 0;
+        case GL_LESS:     return 1;
+        case GL_LEQUAL:   return 2;
+        case GL_EQUAL:    return 3;
+        case GL_GEQUAL:   return 4;
+        case GL_GREATER:  return 5;
+        case GL_NOTEQUAL: return 6;
+        default:          return 7;  /* GL_ALWAYS */
+    }
+}
+
 /* Is the vertex somewhere the setup unit handles (with the 1440 offset,
    x and y must stay inside 0..8191 after it)? */
 static int vert_ok(const R9200DrawVert *v)
@@ -605,6 +709,7 @@ static int vert_ok(const R9200DrawVert *v)
            v->y > -1400.0f && v->y < 6000.0f;
 }
 
+/* is_clear: 1 a colour clear, 2 a depth clear (colour kept), 3 both */
 static int r300_draw(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sampler *samp,
                      const R9200DrawVert *verts, int num_verts,
                      const uint32_t *idx, int num_idx, int use_tex, int is_clear)
@@ -613,7 +718,13 @@ static int r300_draw(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sa
     r9200_memset(&s, 0, sizeof(s));
 
     if (!is_clear) {
-        if (ctx->depth_test || ctx->stencil_test || ctx->ff_alpha_test) return 0;
+        if (ctx->stencil_test || ctx->ff_alpha_test) return 0;
+        if (ctx->depth_test) {
+            if (!d->r300_z_ok || ctx->polygon_offset_fill || !d->cpu_depth) return 0;
+            s.ztest = 1;
+            s.zfunc = gl_zfunc(ctx->depth_func);
+            s.zwrite = ctx->depth_mask ? 1 : 0;
+        }
         if (ctx->blend_enabled) {
             uint32_t sf, df, eq;
             if (!gl_blend_factor(ctx->blend_src_rgb, &sf) || !gl_blend_factor(ctx->blend_dst_rgb, &df) ||
@@ -627,7 +738,19 @@ static int r300_draw(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sa
     }
     s.chmask = (ctx->color_mask[2] ? 1u : 0) | (ctx->color_mask[1] ? 2u : 0) |
                (ctx->color_mask[0] ? 4u : 0) | (ctx->color_mask[3] ? 8u : 0);
-    if (!s.chmask) return 1;
+    if (is_clear & 2) {
+        /* depth clear: Z always passes and is written */
+        s.ztest = 1;
+        s.zfunc = 7;
+        s.zwrite = 1;
+    }
+    if (!s.chmask || !(is_clear & 1 || !is_clear)) {
+        /* no colour to write: keep it by blending with ZERO, ONE */
+        if (!s.ztest || !s.zwrite) return 1;
+        s.chmask = 0xf;
+        s.blend_on = 1;
+        s.blendcntl = 1u | (1u << 2) | (32u << 16) | (33u << 24);
+    }
 
     if (use_tex && tex) {
         if (tex->width > R300_MAX_TEX || tex->height > R300_MAX_TEX || !d->r300_tex_ok) return 0;
@@ -665,6 +788,15 @@ static int r300_draw(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sa
     if (s.use_tex && !r300_prepare_tex(d, tex, base, gpu, &s.tgpu, &s.tpitch)) {
         IGraphics->UnlockBitMap(lock);
         return 0;
+    }
+    if (s.ztest) {
+        s.zgpu = gpu + d->r300_z_off;
+        s.zpitch = d->r300_z_pitch;
+        /* a depth clear of the whole buffer needs no copy first */
+        int whole = (is_clear & 2) && s.sx0 == 0 && s.sy0 == 0 &&
+                    s.sx1 == d->width - 1 && s.sy1 == d->height - 1;
+        if (!d->r300_z_gpu_valid && !whole) r300_z_upload(d, base);
+        d->r300_z_gpu_valid = 1;
     }
 
     CmdBuf c = { NULL, 0, 0, 1 };
@@ -717,12 +849,14 @@ static int r300_draw(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9200Sa
         c.buf[start + 1] = 4u | (3u << 4) | ((uint32_t)nv << 16); /* VAP_VF_CNTL: triangle list, vertex data */
     }
     R(&c, 0x4e4c, 0xa);                      /* flush + free the colour cache */
+    if (s.ztest) R(&c, 0x4f18, 0x3);         /* flush + free the Z cache */
 
     int ok = c.ok;
     if (ok) r300_submit(&c);
     r9200_free(c.buf);
     IGraphics->UnlockBitMap(lock);
     if (!ok) return 0;
+    if (s.ztest && s.zwrite) d->r300_z_cpu_valid = 0;
     d->hw_dirty = 1;
     d->cpu_dirty = 0;
     return 1;
@@ -737,21 +871,33 @@ int r9200_r300_draw_tris(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R92
     return r300_draw(ctx, d, tex, samp, verts, num_verts, indices, num_indices, use_tex, 0);
 }
 
-/* glClear of the colour buffer: a quad over the scissor rectangle, blending
-   off. Depth and stencil stay with the CPU (the caller clears them). */
-int r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask)
+/* glClear: colour and depth by one quad over the scissor rectangle, at the
+   clear depth, blending off. What it leaves (stencil, or depth without a
+   GPU Z buffer) is returned in *left for the CPU. */
+int r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask, GLbitfield *left)
 {
+    *left = mask & GL_STENCIL_BUFFER_BIT;
     if (!ctx || !d || !d->r300_active || !s_dev) return 0;
-    if (!(mask & GL_COLOR_BUFFER_BIT)) return 1;
+    int what = (mask & GL_COLOR_BUFFER_BIT) ? 1 : 0;
+    if ((mask & GL_DEPTH_BUFFER_BIT) && ctx->depth_mask) {
+        if (d->r300_z_ok && d->cpu_depth) what |= 2;
+        else *left |= GL_DEPTH_BUFFER_BIT;
+    }
+    if (!what) return 1;
+    float z = r9200_clampf(ctx->clear_depth, 0.0f, 1.0f);
     float r = r9200_clampf(ctx->clear_r, 0.0f, 1.0f), g = r9200_clampf(ctx->clear_g, 0.0f, 1.0f);
     float b = r9200_clampf(ctx->clear_b, 0.0f, 1.0f), a = r9200_clampf(ctx->clear_a, 0.0f, 1.0f);
     float w = (float)d->width, h = (float)d->height;
     R9200DrawVert q[4] = {
-        { 0, 0, 0, 1, 0, 0, r, g, b, a }, { w, 0, 0, 1, 0, 0, r, g, b, a },
-        { w, h, 0, 1, 0, 0, r, g, b, a }, { 0, h, 0, 1, 0, 0, r, g, b, a },
+        { 0, 0, z, 1, 0, 0, r, g, b, a }, { w, 0, z, 1, 0, 0, r, g, b, a },
+        { w, h, z, 1, 0, 0, r, g, b, a }, { 0, h, z, 1, 0, 0, r, g, b, a },
     };
     static const uint32_t qi[6] = { 0, 1, 2, 0, 2, 3 };
-    return r300_draw(ctx, d, NULL, NULL, q, 4, qi, 6, 0, 1);
+    if (!r300_draw(ctx, d, NULL, NULL, q, 4, qi, 6, 0, what)) {
+        *left = mask;
+        return 0;
+    }
+    return 1;
 }
 
 #else /* host build: no R300 */
@@ -773,6 +919,6 @@ int  r9200_r300_draw_tris(MesaContext ctx, MesaDrawable d, R9200Texture *tex, R9
     (void)indices; (void)num_indices; (void)use_tex;
     return 0;
 }
-int  r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask) { (void)ctx; (void)d; (void)mask; return 0; }
+int  r9200_r300_clear(MesaContext ctx, MesaDrawable d, GLbitfield mask, GLbitfield *left) { (void)ctx; (void)d; *left = mask; return 0; }
 
 #endif /* __amigaos4__ */
