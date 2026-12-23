@@ -9,7 +9,7 @@
  *                        writes RB3D_COLOROFFSET3 (render target 3, unused
  *                        by the 2D driver) and reads the register back
  *   r300probe CLEARTEST [OPEN] [FMT565] [STATE] [VAPCNTL] [CODE0] [LIST]
- *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [ADDR]
+ *                       [DIRECT] [COL=n] [MSPOS] [RESET] [PIXELS] [CONST] [EDGE=n] [GOURAUD] [BLEND] [VS] [VSDBG=n] [TEX] [TEXLOC=n] [VIEWPORT] [WSCALE=w] [CLIPZ] [ZRAMP] [B32] [CSWAP=n] [BILINEAR] [ADDR]
  *                        draws one flat-coloured quad with the 3D engine into
  *                        the middle of a 64x64 VRAM bitmap and checks the
  *                        pixels inside and outside it. OPEN: scissor and clip
@@ -40,6 +40,10 @@
  *                        times w; CLIPZ: clipping on, z from -0.5 to 3 across
  *                        the quad, so the right 4/7 must be clipped away;
  *                        ZRAMP: the same quad with clipping off (control);
+ *                        B32: ARGB8888 target (in a 16-bit bitmap twice as
+ *                        wide); CSWAP=n: RB3D_COLORPITCH0 endian swap (no
+ *                        effect seen);
+ *                        BILINEAR: texture with bilinear filtering;
  *                        ADDR: no drawing, a ZB_ZPASS_ADDR write into the
  *                        bitmap to check the GPU address of VRAM.
  *                        So far (2026-12-23) it runs without a hang but draws
@@ -145,7 +149,7 @@ static int cn;
 static void R(uint32 reg, uint32 val) { cbuf[cn++] = PKT0(reg, 1); cbuf[cn++] = val; }
 static uint32 fbits(float f) { union { float f; uint32 u; } x; x.f = f; return x.u; }
 
-struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp; float wscale; };
+struct copts { int open, fmt565, use_state, vapcntl, code0, list, direct, colloc, addrtest, mspos, reset, dump, konst, edge, scopen, clipopen, noofs; long sc0, sc1; int gouraud, blend, vs, vsdbg, tex, texloc, texdbg, vp, clipz, zramp, b32, cswap, bilinear; float wscale; };
 
 /* the TEX texture: 8x8 RGB565 in spare rows (TROW..) of the target bitmap.
    (A second bitmap, allocated and locked while the first was locked, was in
@@ -156,6 +160,50 @@ static uint16 texel(int tx, int ty)
     return (uint16)(((tx * 4 + 3) << 11) | ((ty * 8 + 7) << 5) | (((tx + ty) & 1) ? 31 : 0));
 }
 
+static void texel_rgb(int tx, int ty, float c[3])
+{
+    uint16 t = texel(tx, ty);
+    c[0] = ((t >> 11) & 31) / 31.0f; c[1] = ((t >> 5) & 63) / 63.0f; c[2] = (t & 31) / 31.0f;
+}
+
+/* the texture at (s, t): point sampled, or bilinear with the texel centres at
+   (i + 0.5) / 8 and the edges clamped to the last texel */
+static void sample_tex(float s, float t, int bilinear, float out[3])
+{
+    if (!bilinear) {
+        int tx = (int)(s * TW), ty = (int)(t * TH);
+        if (tx > TW - 1) tx = TW - 1;
+        if (ty > TH - 1) ty = TH - 1;
+        texel_rgb(tx, ty, out);
+        return;
+    }
+    float u = s * TW - 0.5f, v = t * TH - 0.5f;
+    int i0 = (int)(u + 16) - 16, j0 = (int)(v + 16) - 16;   /* floor */
+    float fu = u - i0, fv = v - j0;
+    int i1 = i0 + 1, j1 = j0 + 1;
+    if (i0 < 0) i0 = 0;
+    if (j0 < 0) j0 = 0;
+    if (i1 > TW - 1) i1 = TW - 1;
+    if (j1 > TH - 1) j1 = TH - 1;
+    float a[3], b[3], c[3], d[3];
+    texel_rgb(i0, j0, a); texel_rgb(i1, j0, b); texel_rgb(i0, j1, c); texel_rgb(i1, j1, d);
+    for (int k = 0; k < 3; k++)
+        out[k] = (a[k] * (1 - fu) + b[k] * fu) * (1 - fv) + (c[k] * (1 - fu) + d[k] * fu) * fv;
+}
+
+/* The register aperture swaps bytes within 16-bit units (for the 16-bit
+   Workbench), so the CPU reads a little-endian ARGB8888 dword with its two
+   halves exchanged: ARGB ffff7f40 reads as 7f40ffff. (RB3D_COLORPITCH0's
+   COLORENDIAN changed nothing.) halfswap() converts both ways. */
+static uint32 halfswap(uint32 v) { return (v << 16) | (v >> 16); }
+
+/* a target pixel as the CPU reads it: RGB565, or ARGB8888 (halves swapped) */
+static void decode_px(uint32 v, int b32, int got[3])
+{
+    if (b32) { v = halfswap(v); got[0] = (v >> 16) & 255; got[1] = (v >> 8) & 255; got[2] = v & 255; }
+    else     { got[0] = (v >> 11) & 31;  got[1] = (v >> 5) & 63;  got[2] = v & 31; }
+}
+
 static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts *o)
 {
     int open = o->open, fmt565 = o->fmt565, use_state = o->use_state;
@@ -164,14 +212,18 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     struct Screen *wb = IIntuition->LockPubScreen(NULL);
     if (!wb) { printf("no Workbench screen\n"); return 10; }
     uint32 depth = IGraphics->GetBitMapAttr(wb->RastPort.BitMap, BMA_DEPTH);
-    struct BitMap *bm = IGraphics->AllocBitMap(W, o->tex ? TROW + TH : H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
+    /* B32: a 16-bit bitmap twice as wide, used as a 64-pixel ARGB8888 target
+       (a 32-bit bitmap was placed in main RAM, not VRAM) */
+    struct BitMap *bm = IGraphics->AllocBitMap(o->b32 ? 2 * W : W, o->tex ? TROW + TH : H, depth, BMF_DISPLAYABLE | BMF_MINPLANES,
                                                wb->RastPort.BitMap);
     IIntuition->UnlockPubScreen(NULL, wb);
     if (!bm) { printf("AllocBitMap failed\n"); return 10; }
     if (depth != 16) { printf("screen depth %lu: this test handles 16-bit only\n", (unsigned long)depth);
                        IGraphics->FreeBitMap(bm); return 10; }
     /* background: a marker, or with BLEND a dark grey to blend over */
-    const uint16 marker = o->blend ? 0x39e7 : 0x5a5a;
+    const int b32 = o->b32;
+    /* as the CPU writes and reads it; ARGB ff3c3c3c for the 32-bit blend */
+    const uint32 marker = b32 ? (o->blend ? halfswap(0xff3c3c3cu) : 0x5a5a5a5au) : (o->blend ? 0x39e7u : 0x5a5au);
 
     APTR base = NULL; uint32 bpr = 0;
     APTR lock = IGraphics->LockBitMapTags(bm, LBM_BaseAddress, &base, LBM_BytesPerRow, &bpr, TAG_DONE);
@@ -198,9 +250,14 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         if (texgpu & 31) { printf("texture not 32-byte aligned\n"); IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 10; }
     }
 
-    volatile uint16 *px = (volatile uint16 *)base;
-    uint32 pitch = bpr / 2;
-    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) px[y * pitch + x] = marker;
+    volatile uint16 *px16 = (volatile uint16 *)base;
+    volatile uint32 *px32 = (volatile uint32 *)base;
+    uint32 pitch = b32 ? bpr / 4 : bpr / 2;  /* in target pixels */
+    #define PX(x, y) (b32 ? px32[(y) * pitch + (x)] : (uint32)px16[(y) * pitch + (x)])
+    const int hexw = b32 ? 8 : 4;
+    for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        if (b32) px32[y * pitch + x] = marker; else px16[y * pitch + x] = (uint16)marker;
+    }
 
     cn = 0;
     if (o->addrtest) {
@@ -219,9 +276,9 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         res->unlock(d);
         int changed = 0, fx = -1, fy = -1;
         for (int y = 0; y < H; y++) for (int x = 0; x < W; x++)
-            if (px[y * pitch + x] != marker) { if (!changed) { fx = x; fy = y; } changed++; }
-        printf("wait_idle %d; pixels changed %d (first at %d,%d); row 8 x 8,9: %04lx %04lx\n",
-               idle, changed, fx, fy, (unsigned long)px[8 * pitch + 8], (unsigned long)px[8 * pitch + 9]);
+            if (PX(x, y) != marker) { if (!changed) { fx = x; fy = y; } changed++; }
+        printf("wait_idle %d; pixels changed %d (first at %d,%d); row 8 x 8,9: %0*lx %0*lx\n",
+               idle, changed, fx, fy, hexw, (unsigned long)PX(8, 8), hexw, (unsigned long)PX(9, 8));
         IGraphics->UnlockBitMap(lock);
         IGraphics->FreeBitMap(bm);
         return changed ? 0 : 5;
@@ -229,7 +286,8 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     R(0x4e4c, 0xa);                          /* RB3D_DSTCACHE_CTLSTAT: flush + free */
     /* colour buffer */
     R(0x4e28, gpu);                          /* RB3D_COLOROFFSET0 */
-    R(0x4e38, pitch | (4u << 21));           /* RB3D_COLORPITCH0: pitch, RGB565, no swap */
+    /* RB3D_COLORPITCH0: pitch, RGB565 (4) or ARGB8888 (6), endian swap CSWAP=n */
+    R(0x4e38, pitch | ((uint32)(o->cswap & 3) << 19) | ((b32 ? 6u : 4u) << 21));
     R(0x4e00, 0);                            /* RB3D_CCTL */
     /* RB3D_BLENDCNTL: off, or src * GL_SRC_ALPHA + dst * GL_ONE_MINUS_SRC_ALPHA
        (add and clamp), reading the destination */
@@ -308,7 +366,10 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
     } else if (o->tex) {
         /* texture 0: 8x8 RGB565, point sampled, clamped to the last texel */
         R(0x4100, 0);                        /* TX_INVALTAGS */
-        R(0x4400, 2u | (2u << 3) | (2u << 6) | (1u << 9) | (1u << 11)); /* TX_FILTER0_0: clamp s,t,r; point mag/min; no mip */
+        /* TX_FILTER0_0: clamp s,t,r to the last texel; mag/min point (1) or
+           bilinear (2); no mip */
+        uint32 flt = o->bilinear ? 2u : 1u;
+        R(0x4400, 2u | (2u << 3) | (2u << 6) | (flt << 9) | (flt << 11));
         R(0x4440, 0);                        /* TX_FILTER1_0 */
         R(0x4480, (TW - 1) | ((TH - 1) << 11) | (1u << 31)); /* TX_FORMAT0_0: 8x8, 1 level, use TXPITCH */
         R(0x44c0, 6u | (5u << 9) | (2u << 12) | (1u << 15) | (0u << 18)); /* TX_FORMAT1_0: 5_6_5; a = 1, r = c2, g = c1, b = c0; 2D */
@@ -500,23 +561,23 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
            (unsigned long)RADEON_DEV_READ(d, 0x4e28), (unsigned long)RADEON_DEV_READ(d, 0x4e38));
 
     int inside = 0, outside_changed = 0;
-    uint32 first = px[((Y0 + Y1) / 2) * pitch + (X0 + X1) / 2];
+    uint32 first = PX((X0 + X1) / 2, (Y0 + Y1) / 2);
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
-        uint16 v = px[y * pitch + x];
+        uint32 v = PX(x, y);
         int in = x >= X0 && x < X1 && y >= Y0 && y < Y1;
         if (in && v != marker) inside++;
         if (!in && v != marker) outside_changed++;
     }
-    printf("centre pixel %04lx; inside changed %d of %d; outside changed %d\n",
-           (unsigned long)first, inside, (X1 - X0) * (Y1 - Y0), outside_changed);
+    printf("centre pixel %0*lx; inside changed %d of %d; outside changed %d\n",
+           hexw, (unsigned long)first, inside, (X1 - X0) * (Y1 - Y0), outside_changed);
     for (int y = Y0 - 1; y <= Y0 + 1; y++)
-        printf("  row %d: %04lx %04lx %04lx\n", y, (unsigned long)px[y * pitch + X0 - 1],
-               (unsigned long)px[y * pitch + X0], (unsigned long)px[y * pitch + X0 + 1]);
+        printf("  row %d: %0*lx %0*lx %0*lx\n", y, hexw, (unsigned long)PX(X0 - 1, y),
+               hexw, (unsigned long)PX(X0, y), hexw, (unsigned long)PX(X0 + 1, y));
 
     if (o->dump)
         for (int y = Y0 - 2; y < Y1 + 2; y++) {
             printf("%2d:", y);
-            for (int x = X0 - 2; x < X1 + 2; x++) printf(" %04x", (unsigned)px[y * pitch + x]);
+            for (int x = X0 - 2; x < X1 + 2; x++) printf(" %0*lx", hexw, (unsigned long)PX(x, y));
             printf("\n");
         }
     /* expected colour of each pixel: interpolate at the pixel centre within
@@ -529,7 +590,7 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         float cx = x + 0.5f, cy = y + 0.5f;
         if (o->clipz && cx > xclip - 1.0f) {
             /* beyond the far plane: must be untouched (within 1 pixel: either) */
-            if (cx > xclip + 1.0f && px[y * pitch + x] != marker) { if (!leaked++ && !bad) { wx = x; wy = y; } }
+            if (cx > xclip + 1.0f && PX(x, y) != marker) { if (!leaked++ && !bad) { wx = x; wy = y; } }
             continue;
         }
         int t1 = (cy - Y0) <= (cx - X0) ? 1 : 3;      /* second vertex of the triangle */
@@ -540,21 +601,26 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
         float l1 = ((y2 - y0) * (cx - x2) + (x0 - x2) * (cy - y2)) / den;
         float l2 = 1.0f - l0 - l1;
         float e[3];
-        uint16 dv = marker;
-        float dst[3] = { ((dv >> 11) & 31) / 31.0f, ((dv >> 5) & 63) / 63.0f, (dv & 31) / 31.0f };
+        /* target units: 31/63/31 or 255; tolerance 1 (green 2) or 2 */
+        const int mx[3] = { b32 ? 255 : 31, b32 ? 255 : 63, b32 ? 255 : 31 };
+        /* bilinear into ARGB8888: up to 4/255 off between texels of 0 and 255,
+           in a pattern that follows the two triangles (sub-texel precision of
+           the interpolated coordinate / filter weights, about 1/64) */
+        const int t8 = o->bilinear ? 5 : 2;
+        const int tol[3] = { b32 ? t8 : 1, b32 ? t8 : 2, b32 ? t8 : 1 };
+        int dg[3]; decode_px(marker, b32, dg);
+        float dst[3] = { (float)dg[0] / mx[0], (float)dg[1] / mx[1], (float)dg[2] / mx[2] };
         for (int c = 0; c < 3; c++) {
             float sc = l0 * vc[i0][c] + l1 * vc[i1][c] + l2 * vc[i2][c];
+            if (o->konst) sc = 0.5f;                  /* CONST: grey from the shader */
             if (o->tex && o->texdbg == 1) {
                 /* the coordinate itself: r = s, g = t, b = 0 (z of strq) */
                 float tco[3] = { (cx - X0) / (X1 - X0), (cy - Y0) / (Y1 - Y0), 0 };
                 sc = tco[c];
             } else if (o->tex) {
-                /* point sampling at the pixel centre: s = (x - X0 + 0.5) / 32 */
-                int tx = (int)((cx - X0) / (X1 - X0) * TW), ty = (int)((cy - Y0) / (Y1 - Y0) * TH);
-                if (tx > TW - 1) tx = TW - 1;
-                if (ty > TH - 1) ty = TH - 1;
-                uint16 t = texel(tx, ty);
-                float tc[3] = { ((t >> 11) & 31) / 31.0f, ((t >> 5) & 63) / 63.0f, (t & 31) / 31.0f };
+                /* sampled at the pixel centre: s = (x - X0 + 0.5) / 32 */
+                float tc[3];
+                sample_tex((cx - X0) / (X1 - X0), (cy - Y0) / (Y1 - Y0), o->bilinear, tc);
                 sc *= tc[c];
             }
             float al = l0 * vc[i0][3] + l1 * vc[i1][3] + l2 * vc[i2][3];
@@ -562,25 +628,26 @@ static int clear_test(struct RadeonCPRes *res, radeon_dev d, const struct copts 
             if (e[c] < 0) e[c] = 0;
             if (e[c] > 1) e[c] = 1;
         }
-        uint16 v = px[y * pitch + x];
-        int got[3] = { (v >> 11) & 31, (v >> 5) & 63, v & 31 };
-        int want[3] = { (int)(e[0] * 31 + 0.5f), (int)(e[1] * 63 + 0.5f), (int)(e[2] * 31 + 0.5f) };
+        int got[3];
+        decode_px(PX(x, y), b32, got);
+        int want[3] = { (int)(e[0] * mx[0] + 0.5f), (int)(e[1] * mx[1] + 0.5f), (int)(e[2] * mx[2] + 0.5f) };
         int badpx = 0;
         for (int c = 0; c < 3; c++) {
             int d = got[c] > want[c] ? got[c] - want[c] : want[c] - got[c];
             if (d > maxerr[c]) { maxerr[c] = d; }
-            if (d > (c == 1 ? 2 : 1)) badpx = 1;
+            if (d > tol[c]) badpx = 1;
         }
         if (badpx && !bad++) { wx = x; wy = y; }
     }
     if (o->clipz) printf("clipping: far plane at x = %.2f; %d pixels drawn beyond it\n", xclip, leaked);
     bad += leaked;
-    printf("expected colours: max error r %d g %d b %d (of 31/63/31); %d pixels off by more than 1 (g 2)",
-           maxerr[0], maxerr[1], maxerr[2], bad);
+    printf("expected colours: max error r %d g %d b %d (of %s); %d pixels off by more than %s",
+           maxerr[0], maxerr[1], maxerr[2], b32 ? "255" : "31/63/31", bad, b32 ? (o->bilinear ? "5" : "2") : "1 (g 2)");
     if (bad) printf(", first at %d,%d", wx, wy);
     printf("\n");
-    printf("corners: %04x %04x %04x %04x\n", (unsigned)px[Y0 * pitch + X0], (unsigned)px[Y0 * pitch + X1 - 1],
-           (unsigned)px[(Y1 - 1) * pitch + X1 - 1], (unsigned)px[(Y1 - 1) * pitch + X0]);
+    printf("corners: %0*lx %0*lx %0*lx %0*lx\n", hexw, (unsigned long)PX(X0, Y0), hexw, (unsigned long)PX(X1 - 1, Y0),
+           hexw, (unsigned long)PX(X1 - 1, Y1 - 1), hexw, (unsigned long)PX(X0, Y1 - 1));
+    #undef PX
     if (!bad && inside) { IGraphics->UnlockBitMap(lock); IGraphics->FreeBitMap(bm); return 0; }
     IGraphics->UnlockBitMap(lock);
     IGraphics->FreeBitMap(bm);
@@ -628,6 +695,9 @@ int main(int argc, char **argv)
             if (!strcasecmp(argv[i], "BLEND")) o.blend = 1;
             if (!strcasecmp(argv[i], "VS")) { o.vs = 1; o.colloc = 1; }
             if (!strcasecmp(argv[i], "TEX")) o.tex = 1;
+            if (!strcasecmp(argv[i], "B32")) o.b32 = 1;
+            if (!strcasecmp(argv[i], "BILINEAR")) o.bilinear = 1;
+            if (!strncasecmp(argv[i], "CSWAP=", 6)) o.cswap = atoi(argv[i] + 6) & 3;
             if (!strcasecmp(argv[i], "VIEWPORT")) o.vp = 1;
             if (!strcasecmp(argv[i], "CLIPZ")) { o.clipz = 1; o.zramp = 1; o.vp = 1; }
             if (!strcasecmp(argv[i], "ZRAMP")) { o.zramp = 1; o.vp = 1; }   /* the CLIPZ quad, clipping off */
